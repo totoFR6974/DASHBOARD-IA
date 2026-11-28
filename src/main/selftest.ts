@@ -23,7 +23,6 @@ import { macModelChoice } from './providers/comfyui';
 import { findCitedImagePaths } from './cited-images';
 import { approvalDisabled, isLocalOllamaUrl, macLaunchAgentPlist, macOllamaApp } from './ollama-autostart';
 import { chatContextSize, OllamaProvider } from './providers/ollama';
-import { createServer } from 'node:http';
 import { isAllowedOllamaDownload, OLLAMA_SETUP_SILENT_ARGS, ollamaUpdateAvailable, pickOllamaRelease } from './ollama-update';
 import { detectExistingComfy, findComfyRoot, unpackedPath } from './image-engine';
 import { isAllowedExternalUrl, recommendModel, Setup } from './setup';
