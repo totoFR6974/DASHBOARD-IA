@@ -18,7 +18,7 @@ export interface ModulesDeps {
 }
 
 /** Ordre d'affichage (le même que le registre). */
-export const MODULE_ORDER: ModuleId[] = ['chat', 'voice', 'vision', 'cutout', 'semantic', 'images'];
+export const MODULE_ORDER: ModuleId[] = ['chat', 'voice', 'vision', 'cutout', 'semantic', 'images', 'video'];
 const NAMES: Record<ModuleId, string> = {
   chat: 'Modèle local de discussion',
   voice: 'Dictée vocale',
@@ -26,6 +26,7 @@ const NAMES: Record<ModuleId, string> = {
   cutout: 'Détourage',
   semantic: 'Recherche par le sens',
   images: 'Images locales',
+  video: 'Analyse de vidéos',
 };
 /** Identifiants historiques des sections des Réglages (gardés : raccourcis, tests visuels). */
 const IDS: Record<ModuleId, { card: string; body: string }> = {
@@ -35,6 +36,7 @@ const IDS: Record<ModuleId, { card: string; body: string }> = {
   cutout: { card: 'cutout-settings', body: 'cutout-settings-body' },
   semantic: { card: 'semantic-settings', body: 'semantic-settings-body' },
   images: { card: 'img-settings', body: 'img-settings-body' },
+  video: { card: 'video-settings', body: 'video-settings-body' },
 };
 
 let deps: ModulesDeps;

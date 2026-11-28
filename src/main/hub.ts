@@ -70,7 +70,9 @@ import { CodexProvider } from './providers/codex';
 import { AntigravityProvider } from './providers/antigravity';
 import { CancelledError, type Provider, type RunContext, type RunResult } from './providers/provider';
 import { JsonFile } from './store';
-import { DELEGATION_TOOLS, KNOWLEDGE_TOOLS, MCP_SERVER_NAME, McpServer, chooseNotesBase, type DelegableAgent, type DelegationResult } from './mcp-server';
+import { DELEGATION_TOOLS, KNOWLEDGE_TOOLS, VIDEO_TOOLS, MCP_SERVER_NAME, McpServer, chooseNotesBase, type DelegableAgent, type DelegationResult } from './mcp-server';
+import { VideoTools } from './video-tools';
+import { formatChatFiche, formatToolResult, parseVideoCommand, VideoAnalyzer, WhisperBridge, type VideoProgress } from './video';
 import { defaultEmbedModel, EMBED_MODELS, SemanticIndex } from './semantic';
 import type { SemanticHit, SemanticStatus } from '../shared/types';
 import { defaultRoles, illustratorRole, imagePathsIn, OBSERVER_ID, observerRole, roleModel, WorkflowEngine, type TaskSpec, type WorkflowHost } from './workflows';
@@ -369,6 +371,13 @@ export class Hub {
   readonly cutout: Cutout;
   /** Modules complémentaires (registre unique des modèles à télécharger). */
   readonly modules: Modules;
+  /** Analyse de vidéos : yt-dlp + ffmpeg (<données>/tools/video), fiches dans <données>/videos. */
+  readonly video: VideoTools;
+  private videoAnalyzer!: VideoAnalyzer;
+  /** Transcription Whisper demandée à l'interface (même mécanisme que le détourage). */
+  private whisper!: WhisperBridge;
+  /** Dernière étape affichée par tâche (une ligne d'activité par étape, mise à jour au fil de l'eau). */
+  private videoStages = new WeakMap<Task, string>();
 
   /**
    * @param dataDir  dossier des données (db.json, settings.json)
@@ -496,6 +505,17 @@ export class Hub {
       modelsDir: join(dataDir, 'models'),
       emit: (ev) => this.emit(ev),
       allowedPath: (p) => this.imageRoots().some((root) => p.toLowerCase().startsWith(resolve(root).toLowerCase() + sep)),
+    });
+    this.video = new VideoTools(join(baseDir, 'tools', 'video'), () => void this.modules?.refresh('video'));
+    this.whisper = new WhisperBridge((id, pcm) => this.emit({ type: 'transcribeRequest', id, data: pcm, language: this.settings.voiceLanguage ?? 'fr' }));
+    this.videoAnalyzer = new VideoAnalyzer({
+      tools: this.video,
+      dir: join(baseDir, 'videos'),
+      ollamaUrl: () => this.settings.ollamaUrl,
+      visionModel: () => this.videoVisionModel(),
+      writerModel: () => this.videoWriterModel(),
+      whisperReady: () => this.voice.status().models.some((m) => m.installedVariants.length > 0),
+      transcribe: (pcm, signal) => this.whisper.request(pcm, signal),
     });
     this.db = new JsonFile<Db>(join(dataDir, 'db.json'), { conversations: [], tasks: [], workflows: [] });
     if (!Array.isArray(this.db.data.workflows)) this.db.data.workflows = [];
@@ -629,6 +649,7 @@ export class Hub {
       delegate: (parent, agent, demande, contexte, options) => this.delegate(parent, agent, demande, contexte, options),
       searchNotes: (parent, question, base, nombre) => this.searchNotesForAgent(parent, question, base, nombre),
       delegationEnabled: () => this.settings.delegationEnabled !== false,
+      analyzeVideo: (parent, cible, demande, images, signal) => this.analyzeVideoForAgent(parent, cible, demande, images, signal),
     });
 
     this.setup = new Setup({
@@ -656,6 +677,7 @@ export class Hub {
       },
       voice: this.voice,
       cutout: this.cutout,
+      video: this.video,
       images: this.images,
       installImageModel: (id) => this.installImageModel(id),
       deleteImageModel: (id) => this.deleteImageModel(id),
@@ -1282,9 +1304,19 @@ export class Hub {
         const isClaude = info.id === 'claude';
         const extraTools = isClaude ? this.settings.claudeAllowedMcp.map(mcpToolPrefix) : [];
         // chercher_notes (lecture seule) toujours autorisé ; la délégation seulement si elle est activée dans les réglages.
-        const hubTools = mcp ? [...(this.settings.delegationEnabled !== false ? DELEGATION_TOOLS : []), ...KNOWLEDGE_TOOLS] : [];
+        const hubTools = mcp ? [...(this.settings.delegationEnabled !== false ? DELEGATION_TOOLS : []), ...KNOWLEDGE_TOOLS, ...VIDEO_TOOLS] : [];
         const allowedTools = [...hubTools, ...extraTools];
         const addDirs = [...(run.addDirs ?? []), ...(isClaude ? this.settings.claudeExtraDirs.filter((d) => existsSync(d)) : [])];
+        // Fiches vidéo (analyser_video) : Claude doit pouvoir lire la fiche et les images clés par leur chemin absolu.
+        if (isClaude && mcp) {
+          const videos = join(this.baseDir, 'videos');
+          try {
+            mkdirSync(videos, { recursive: true });
+            addDirs.push(videos);
+          } catch {
+            /* dossier non créable : Claude garde l'outil, sans pouvoir ouvrir les fichiers */
+          }
+        }
         const systemAppend = isClaude && mcp ? await this.claudeBriefing(run.permission) : undefined;
         // Session persistante sur le point d'être (r)ouverte alors qu'elle est ouverte ailleurs (terminal…) : on prévient,
         // sinon les deux suites divergent sans que personne ne le voie.
@@ -1492,6 +1524,7 @@ export class Hub {
     }
     lines.push(
       "Notes de l'utilisateur : l'outil mcp__hub__chercher_notes (paramètres : question, base facultative, nombre facultatif) retrouve PAR LE SENS les passages de ses bases de connaissances (notes Markdown/Obsidian du hub), même sans les mots exacts. Utilise-le dès que la demande peut s'appuyer sur ce qu'il a déjà noté (projets, décisions, préférences, comptes rendus).",
+      "Vidéos : l'outil mcp__hub__analyser_video (paramètres : url_ou_chemin, demande facultative, images facultatif) transforme une vidéo YouTube (ou un fichier vidéo local) en fiche Markdown légère, EN LOCAL et sans quota : texte horodaté + images clés décrites ; il renvoie un court résumé et les chemins absolus de la fiche et des images. Utilise-le plutôt que de regarder ou de transcrire toi-même une vidéo ; avec une demande précise, tu obtiens les passages utiles avec leur lien horodaté.",
       '',
       'Règles :',
       "- MONTRER UNE IMAGE : pour montrer une image du PC (capture d'écran, maquette, rendu), écris son CHEMIN ABSOLU dans ta réponse (ex. C:\\dossier\\capture.png) : le hub l'affiche en vignette dans la discussion. Un lien Markdown vers un chemin relatif au dossier de la discussion marche aussi.",
@@ -1769,6 +1802,11 @@ export class Hub {
 
   cutoutDone(id: string, png: Uint8Array | null, error?: string): void {
     this.cutout.done(id, png, error);
+  }
+
+  /** Réponse de l'interface à une demande de transcription Whisper (analyse de vidéo). */
+  transcribeDone(id: string, segments: { start: number; end: number; text: string }[] | null, error?: string): void {
+    this.whisper.done(id, segments, error);
   }
 
   /**
@@ -2445,6 +2483,9 @@ export class Hub {
       this.emit({ type: 'conversation', conversation: conv });
       return [];
     }
+    // « /video <lien> [demande] » : analyse locale de la vidéo (pas d'IA de la discussion sollicitée).
+    const video = !all.length ? parseVideoCommand(typed) : null;
+    if (video) return this.runVideoCommand(conv, typed, video);
     const infos = await this.listProviders();
     // Commande Claude Code (« /compact », « /context »…) : envoyée à Claude seul (les autres IA ne la connaissent pas).
     const slash = !all.length && isSlashCommand(typed) && conv.participants.some((p) => p.providerId === 'claude');
@@ -2524,6 +2565,122 @@ export class Hub {
     for (const t of tasks) this.emit({ type: 'task', task: t });
     for (const start of starts) start();
     return tasks;
+  }
+
+  // ---------- Analyse de vidéos ----------
+
+  /** Modèle vision d'Ollama pour décrire les images clés : celui de l'agent Observateur, sinon le premier installé. */
+  private async videoVisionModel(): Promise<string | null> {
+    const info = (await this.listProviders()).find((p) => p.id === 'ollama');
+    if (!info) return null;
+    const observer = this.settings.roles.find((r) => r.id === OBSERVER_ID && r.providerId === 'ollama');
+    return (observer ? roleModel(observer, info) : info.visionModels?.[0]) ?? null;
+  }
+
+  /** Modèle d'Ollama qui condense le texte : celui de l'agent Rédacteur, sinon qwen3:14b, sinon le modèle par défaut. */
+  private async videoWriterModel(): Promise<string | null> {
+    const info = (await this.listProviders()).find((p) => p.id === 'ollama');
+    if (!info) return null;
+    const installed = info.models ?? [];
+    const writer = this.settings.roles.find((r) => r.id === 'redacteur' && r.providerId === 'ollama');
+    const wanted = [writer?.model, 'qwen3:14b', info.defaultModel].filter((m): m is string => !!m);
+    return wanted.find((m) => installed.includes(m)) ?? null;
+  }
+
+  /** Ligne d'activité « 🎞 … » d'une tâche : une par étape, mise à jour au fil de la progression. */
+  private noteVideoProgress(task: Task, p: VideoProgress): void {
+    const text = `🎞 ${p.message}${p.total ? ` (${p.done ?? 0}/${p.total})` : ''}`;
+    const last = task.activity[task.activity.length - 1];
+    if (last && last.kind === 'info' && last.text.startsWith('🎞 ') && this.videoStages.get(task) === p.stage) {
+      last.text = text;
+      last.at = Date.now();
+    } else {
+      task.activity.push({ at: Date.now(), kind: 'info', text });
+    }
+    this.videoStages.set(task, p.stage);
+    this.emit({ type: 'task', task });
+  }
+
+  /** Outil MCP analyser_video : la progression s'affiche dans la tâche de Claude qui l'appelle. */
+  private async analyzeVideoForAgent(parentTaskId: string, cible: string, demande: string | undefined, images: boolean, signal: AbortSignal): Promise<string> {
+    const parent = this.db.data.tasks.find((t) => t.id === parentTaskId);
+    const result = await this.videoAnalyzer.analyze(cible, { demande, images }, signal, (p) => {
+      if (parent) this.noteVideoProgress(parent, p);
+    });
+    return formatToolResult(result);
+  }
+
+  /**
+   * « /video <lien> [demande] » dans la discussion : une pseudo-tâche (annulable, file d'attente et « occupé » comme
+   * une réponse normale) qui suit la progression, puis la fiche est postée comme réponse (images jointes à part).
+   */
+  private async runVideoCommand(conv: Conversation, typed: string, cmd: { input: string; demande: string }): Promise<Task[]> {
+    const now = Date.now();
+    const turnId = randomUUID();
+    conv.messages.push({ role: 'user', content: typed, at: now, turnId });
+    if (conv.title === 'Nouvelle discussion') conv.title = `Vidéo : ${cmd.input || '/video'}`.slice(0, 60);
+    conv.updatedAt = now;
+    const model = (await this.videoWriterModel().catch(() => null)) ?? undefined;
+    const task: Task = {
+      id: randomUUID(),
+      conversationId: conv.id,
+      turnId,
+      providerId: 'ollama',
+      model,
+      agent: 'Vidéo',
+      title: typed.replace(/\s+/g, ' ').slice(0, 80),
+      prompt: typed,
+      status: 'running',
+      createdAt: now,
+      startedAt: now,
+      output: '',
+      activity: [],
+    };
+    this.db.data.tasks.push(task);
+    if (this.db.data.tasks.length > MAX_TASKS) this.db.data.tasks.splice(0, this.db.data.tasks.length - MAX_TASKS);
+    const controller = new AbortController();
+    this.running.set(task.id, controller);
+    this.db.save();
+    this.emit({ type: 'conversation', conversation: conv });
+    this.emit({ type: 'task', task });
+
+    void (async () => {
+      let images: string[] = [];
+      try {
+        if (!cmd.input) throw new Error('Utilisation : /video <lien YouTube ou chemin du fichier> [ce que tu cherches dans la vidéo]');
+        const r = await this.videoAnalyzer.analyze(cmd.input, { demande: cmd.demande || undefined }, controller.signal, (p) => this.noteVideoProgress(task, p));
+        task.output = formatChatFiche(r);
+        images = r.images.map((i) => i.path);
+        if (images.length) task.images = images;
+        task.status = 'done';
+      } catch (err: any) {
+        task.status = controller.signal.aborted ? 'cancelled' : 'error';
+        task.error = controller.signal.aborted ? 'Analyse annulée' : String(err?.message ?? err);
+      } finally {
+        this.running.delete(task.id);
+        task.finishedAt = Date.now();
+        task.usage = { durationMs: task.finishedAt - now };
+        const content = task.status === 'done' ? task.output : task.status === 'cancelled' ? CANCELLED_TEXT : `⚠️ ${task.error ?? 'Erreur inconnue'}`;
+        if (this.db.data.conversations.includes(conv)) {
+          conv.messages.push({
+            role: 'assistant',
+            content,
+            at: task.finishedAt,
+            taskId: task.id,
+            providerId: 'ollama',
+            model: task.model,
+            turnId,
+            ...(images.length ? { images } : {}),
+          });
+          conv.updatedAt = task.finishedAt;
+          this.emit({ type: 'conversation', conversation: conv });
+        }
+        this.db.save();
+        this.emit({ type: 'task', task });
+        setTimeout(() => this.drainQueue(conv.id, task), 0);
+      }
+    })();
+    return [task];
   }
 
   /**
@@ -3134,6 +3291,8 @@ export class Hub {
     for (const c of this.running.values()) c.abort();
     for (const id of [...this.delegation.keys()]) this.endDelegation(id);
     this.cutout.shutdown();
+    this.whisper.shutdown();
+    this.video.cancel();
     this.mcp.close();
     this.claudeLogsReader?.stopWatching();
     this.images.stop();

@@ -14,6 +14,8 @@ export const MCP_SERVER_NAME = 'hub';
 export const DELEGATION_TOOLS = [`mcp__${MCP_SERVER_NAME}__demander_a`, `mcp__${MCP_SERVER_NAME}__lister_agents`];
 /** Recherche par le sens dans les bases de connaissances (lecture seule). */
 export const KNOWLEDGE_TOOLS = [`mcp__${MCP_SERVER_NAME}__chercher_notes`];
+/** Analyse d'une vidéo (YouTube ou fichier local) en fiche Markdown légère, tout en local. */
+export const VIDEO_TOOLS = [`mcp__${MCP_SERVER_NAME}__analyser_video`];
 /**
  * Ancien en-tête déclaratif de la tâche appelante : il n'est plus écrit dans la config MCP et il est IGNORÉ par le
  * serveur (la tâche se déduit du jeton). Gardé pour les tests qui vérifient qu'il ne permet pas d'usurpation.
@@ -45,6 +47,11 @@ export interface McpToolHost {
   searchNotes(parentTaskId: string, question: string, base?: string, nombre?: number): Promise<string>;
   /** false = délégation désactivée dans les réglages : demander_a / lister_agents ne sont pas proposés. */
   delegationEnabled?(): boolean;
+  /**
+   * Analyse une vidéo et renvoie un texte COURT (résumé + chemins absolus de la fiche et des images clés).
+   * `signal` est annulé si l'appelant coupe la requête (tâche annulée) : l'analyse doit alors s'arrêter.
+   */
+  analyzeVideo?(parentTaskId: string, urlOuChemin: string, demande: string | undefined, images: boolean, signal: AbortSignal): Promise<string>;
 }
 
 const TOOLS = [
@@ -91,6 +98,21 @@ const TOOLS = [
         nombre: { type: 'integer', minimum: 1, maximum: 20, description: 'Nombre de passages (défaut 6).' },
       },
       required: ['question'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'analyser_video',
+    description:
+      "Analyse une vidéo YouTube (ou un fichier vidéo local) EN LOCAL et en produit une fiche Markdown légère : texte horodaté (sous-titres, sinon transcription) et images clés décrites. Évite d'avoir à regarder la vidéo en entier. Renvoie un court résumé, le chemin ABSOLU de la fiche (à lire ensuite avec Read si besoin) et ceux des images clés. Peut durer plusieurs minutes ; la 2e question sur la même vidéo est bien plus rapide (cache).",
+    inputSchema: {
+      type: 'object',
+      properties: {
+        url_ou_chemin: { type: 'string', description: "Lien YouTube (https://www.youtube.com/watch?v=… ou https://youtu.be/…) ou chemin ABSOLU d'un fichier vidéo local." },
+        demande: { type: 'string', description: "Ce que tu cherches dans la vidéo (facultatif). Avec une demande : passages pertinents horodatés ; sans : résumé structuré." },
+        images: { type: 'boolean', description: 'false = texte seul, sans images clés (plus rapide). Défaut : true.' },
+      },
+      required: ['url_ou_chemin'],
       additionalProperties: false,
     },
   },
@@ -219,7 +241,12 @@ export class McpServer {
       }
       const batch = Array.isArray(payload);
       const messages = batch ? (payload as RpcMessage[]) : [payload as RpcMessage];
-      const replies = (await Promise.all(messages.map((m) => this.dispatch(m, parent)))).filter((r) => r !== null);
+      // Annulation : si le client coupe la connexion avant la réponse (tâche annulée), les outils longs s'arrêtent.
+      const abort = new AbortController();
+      res.on('close', () => {
+        if (!res.writableFinished) abort.abort();
+      });
+      const replies = (await Promise.all(messages.map((m) => this.dispatch(m, parent, abort.signal)))).filter((r) => r !== null);
       // Uniquement des notifications / réponses : 202 sans corps (spec MCP).
       if (replies.length === 0) return this.send(res, 202);
       return this.send(res, 200, batch ? replies : replies[0]);
@@ -228,7 +255,7 @@ export class McpServer {
     }
   }
 
-  private async dispatch(msg: RpcMessage, parent: string): Promise<object | null> {
+  private async dispatch(msg: RpcMessage, parent: string, signal: AbortSignal): Promise<object | null> {
     if (!msg || typeof msg !== 'object' || typeof msg.method !== 'string') {
       // Réponse d'un client (aucune requête serveur→client ici) : ignorée.
       return msg && 'id' in msg && msg.id !== undefined && !('result' in msg || 'error' in msg) ? rpcError(msg.id ?? null, -32600, 'Requête invalide') : null;
@@ -244,7 +271,7 @@ export class McpServer {
           capabilities: { tools: { listChanged: false } },
           serverInfo: { name: 'hub-ia', version: '0.1.0' },
           instructions:
-            'Outils du Hub IA : lister_agents puis demander_a pour confier une sous-tâche à un autre agent ; chercher_notes pour retrouver par le sens un passage des notes de l’utilisateur.',
+            'Outils du Hub IA : lister_agents puis demander_a pour confier une sous-tâche à un autre agent ; chercher_notes pour retrouver par le sens un passage des notes de l’utilisateur ; analyser_video pour transformer une vidéo YouTube en fiche Markdown légère (texte horodaté + images clés).',
         });
       }
       case 'ping':
@@ -254,13 +281,13 @@ export class McpServer {
         return rpcResult(id, { tools: TOOLS.filter((t) => delegation || !DELEGATION_TOOL_NAMES.has(t.name)) });
       }
       case 'tools/call':
-        return rpcResult(id, await this.callTool(String(msg.params?.name ?? ''), msg.params?.arguments ?? {}, parent));
+        return rpcResult(id, await this.callTool(String(msg.params?.name ?? ''), msg.params?.arguments ?? {}, parent, signal));
       default:
         return rpcError(id, -32601, `Méthode inconnue : ${msg.method}`);
     }
   }
 
-  private async callTool(name: string, args: any, parent: string): Promise<object> {
+  private async callTool(name: string, args: any, parent: string, signal?: AbortSignal): Promise<object> {
     const text = (t: string, isError = false) => ({ content: [{ type: 'text', text: t }], isError });
     try {
       if (name === 'lister_agents') {
@@ -294,6 +321,15 @@ export class McpServer {
         const base = typeof args?.base === 'string' && args.base.trim() ? args.base.trim() : undefined;
         const n = Number(args?.nombre);
         return text(await this.host.searchNotes(parent, question, base, Number.isFinite(n) ? Math.max(1, Math.min(20, Math.round(n))) : undefined));
+      }
+      if (name === 'analyser_video') {
+        const cible = String(args?.url_ou_chemin ?? '').trim();
+        if (!cible) return text('Paramètre manquant : « url_ou_chemin » est obligatoire.', true);
+        if (!this.host.analyzeVideo) return text("L'analyse de vidéos n'est pas disponible.", true);
+        const demande = typeof args?.demande === 'string' && args.demande.trim() ? args.demande.trim() : undefined;
+        const im = args?.images;
+        const withImages = !(im === false || im === 'false');
+        return text(await this.host.analyzeVideo(parent, cible, demande, withImages, signal ?? new AbortController().signal));
       }
       return text(`Outil inconnu : ${name}`, true);
     } catch (err: any) {

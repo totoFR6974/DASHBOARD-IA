@@ -745,8 +745,8 @@ export class MobileServer {
 
   private relay(ev: HubEvent): void {
     // Hubs distants : tous les événements (l'interface complète tourne de l'autre côté), sauf les demandes de
-    // détourage, traitées par la fenêtre de ce PC.
-    if (this.hubStreams.size && ev.type !== 'cutoutRequest') for (const res of [...this.hubStreams.keys()]) this.writeHub(res, ev);
+    // détourage et de transcription (analyse de vidéos), traitées par la fenêtre de ce PC.
+    if (this.hubStreams.size && ev.type !== 'cutoutRequest' && ev.type !== 'transcribeRequest') for (const res of [...this.hubStreams.keys()]) this.writeHub(res, ev);
     if (!this.streams.size) return;
     let out: MobileEvent | null = null;
     if (ev.type === 'delta' && ev.conversationId) {

@@ -211,13 +211,20 @@ export interface CutoutStatus {
   error?: string;
 }
 
+/** Segment de parole transcrit par Whisper (module Vidéo) : secondes depuis le début du morceau envoyé. */
+export interface TranscribeSegment {
+  start: number;
+  end: number;
+  text: string;
+}
+
 // ---------- Modules complémentaires (modèles à télécharger une fois) ----------
 
 /**
  * Registre unique des modules (src/main/modules.ts) : dictée, reconnaissance d'images, détourage, recherche par le
- * sens, images locales, et le modèle local de discussion (« de base », traité par l'assistant).
+ * sens, images locales, analyse de vidéos (yt-dlp + ffmpeg), et le modèle local de discussion (« de base »).
  */
-export type ModuleId = 'chat' | 'voice' | 'vision' | 'cutout' | 'semantic' | 'images';
+export type ModuleId = 'chat' | 'voice' | 'vision' | 'cutout' | 'semantic' | 'images' | 'video';
 /** absent : pas installé · installing : téléchargement en cours · installed : prêt · unavailable : impossible sur ce PC (voir reason). */
 export type ModuleState = 'absent' | 'installing' | 'installed' | 'unavailable';
 
@@ -969,6 +976,8 @@ export type HubEvent =
   | { type: 'cutout'; status: CutoutStatus }
   /** Le hub demande à l'interface de détourer une image (octets fournis) ; réponse par cutoutDone(id, …). */
   | { type: 'cutoutRequest'; id: string; path: string; data: Uint8Array }
+  /** Le hub demande à l'interface de transcrire un morceau d'audio (PCM 16 bits, 16 kHz, mono) avec Whisper ; réponse par transcribeDone(id, …). */
+  | { type: 'transcribeRequest'; id: string; data: Uint8Array; language: VoiceLanguage }
   /** Modules complémentaires : état / progression d'un module (même événement pour tous). */
   | { type: 'module'; module: ModuleInfo }
   | { type: 'update'; state: UpdateState }
@@ -1180,6 +1189,8 @@ export interface HubApi {
   cutoutImage(path: string): Promise<string>;
   /** Réponse de l'interface à un événement 'cutoutRequest' (PNG détouré, ou erreur). */
   cutoutDone(id: string, png: Uint8Array | null, error?: string): Promise<void>;
+  /** Réponse de l'interface à un événement 'transcribeRequest' (segments horodatés en secondes depuis le début du morceau, ou erreur). */
+  transcribeDone(id: string, segments: TranscribeSegment[] | null, error?: string): Promise<void>;
   /** Active / désactive le détourage automatique des images d'un agent d'images (ex. Illustrateur). */
   setRoleTransparent(roleId: string, on: boolean): Promise<{ roles: AgentRole[]; plannerRoleId: string }>;
   saveClaudeAccess(allowed: string[], extraDirs: string[]): Promise<ClaudeAccess>;
@@ -1422,6 +1433,7 @@ export const HUB_METHODS = [
   'deleteCutoutModel',
   'cutoutImage',
   'cutoutDone',
+  'transcribeDone',
   'setRoleTransparent',
   'saveClaudeAccess',
   'claudeLogUsage',

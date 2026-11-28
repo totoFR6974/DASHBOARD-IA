@@ -40,7 +40,14 @@ const FR: Record<string, string> = {
   'fewer-permission-prompts': 'Autorise d’avance les commandes sûres les plus utilisées',
   'update-config': 'Modifie les réglages de Claude Code (settings.json)',
   run: 'Lance l’application du projet pour voir un changement',
+  video: 'Analyse une vidéo en local (YouTube ou fichier) et en fait une fiche légère : texte horodaté et images clés',
 };
+
+/**
+ * Commandes du hub lui-même (exécutées par le hub, pas par Claude) : toujours proposées, même sans Claude dans la
+ * discussion. Sur le nom d'une commande de Claude, c'est celle du hub qui prime.
+ */
+const LOCAL_COMMANDS: ClaudeCommand[] = [{ name: 'video', description: FR.video, argumentHint: '<lien YouTube> [ce que tu cherches]', builtin: true }];
 
 /** Origine indiquée par Claude à la fin de la description (« (user) », « (plugin …) ») : retirée, gardée comme étiquette. */
 function split(c: ClaudeCommand): { text: string; skill: boolean } {
@@ -132,8 +139,9 @@ export function attachSlashMenu(opts: SlashMenuOptions): SlashMenu {
 
   const render = () => {
     const q = queryOf();
-    if (q === null || !opts.enabled() || dismissedFor === input.value) return close();
-    if (!commands) {
+    const claudeOn = opts.enabled();
+    if (q === null || dismissedFor === input.value) return close();
+    if (claudeOn && !commands) {
       loading ??= opts
         .load()
         .then((list) => {
@@ -148,11 +156,12 @@ export function attachSlashMenu(opts: SlashMenuOptions): SlashMenu {
         });
       return;
     }
-    shown = rankCommands(commands, q);
+    const claude = claudeOn ? commands ?? [] : [];
+    shown = rankCommands([...claude.filter((c) => !LOCAL_COMMANDS.some((l) => l.name === c.name)), ...LOCAL_COMMANDS], q);
     index = Math.min(index, Math.max(0, shown.length - 1));
     const title = document.createElement('div');
     title.className = 'slash-title';
-    title.textContent = commands.length ? 'Commandes de Claude Code' : 'Commandes de Claude Code : liste pas encore reçue (elle arrive au début de la prochaine session)';
+    title.textContent = !claudeOn ? 'Commandes du hub' : claude.length ? 'Commandes de Claude Code' : 'Commandes de Claude Code : liste pas encore reçue (elle arrive au début de la prochaine session)';
     const items = shown.map((c, i) => {
       const { text, skill } = split(c);
       const row = document.createElement('button');
@@ -193,7 +202,7 @@ export function attachSlashMenu(opts: SlashMenuOptions): SlashMenu {
       });
       return row;
     });
-    if (commands.length && !items.length) {
+    if (!items.length) {
       const none = document.createElement('div');
       none.className = 'slash-none';
       none.textContent = 'Aucune commande ne correspond';

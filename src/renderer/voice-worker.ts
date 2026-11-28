@@ -4,7 +4,7 @@ import { env, pipeline } from '@huggingface/transformers';
 
 type Req =
   | { type: 'load'; id: number; repo: string; device: 'webgpu' | 'wasm'; dtype: Record<string, string> }
-  | { type: 'transcribe'; id: number; audio: Float32Array; language: 'fr' | 'en' | 'auto' };
+  | { type: 'transcribe'; id: number; audio: Float32Array; language: 'fr' | 'en' | 'auto'; timestamps?: boolean };
 
 env.allowRemoteModels = false;
 env.allowLocalModels = true;
@@ -54,9 +54,20 @@ self.onmessage = async (e: MessageEvent<Req>) => {
         task: 'transcribe',
         chunk_length_s: 30,
         stride_length_s: 5,
+        // Analyse de vidéos : segments horodatés (secondes depuis le début de l'audio).
+        ...(m.timestamps ? { return_timestamps: true } : {}),
       });
       const text = (Array.isArray(out) ? out.map((o: any) => o.text).join(' ') : out?.text ?? '').trim();
-      post({ type: 'result', id: m.id, text, ms: Math.round(performance.now() - t0), device });
+      const first = Array.isArray(out) ? out[0] : out;
+      const segments = m.timestamps
+        ? (Array.isArray(first?.chunks) ? first.chunks : []).map((c: any) => {
+            const s = Number(c?.timestamp?.[0]);
+            const e = Number(c?.timestamp?.[1]);
+            const start = Number.isFinite(s) ? s : 0;
+            return { start, end: Number.isFinite(e) ? e : start, text: String(c?.text ?? '').trim() };
+          })
+        : undefined;
+      post({ type: 'result', id: m.id, text, ...(segments ? { segments } : {}), ms: Math.round(performance.now() - t0), device });
     }
   } catch (err: any) {
     post({ type: 'error', id: m.id, message: err?.message ?? String(err) });
