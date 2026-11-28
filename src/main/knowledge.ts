@@ -3,7 +3,7 @@
 // Ne dépend pas d'Electron (testable avec selftest).
 import { randomUUID } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
-import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, statSync } from 'node:fs';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type { AgentRole, KnowledgeInfo, KnowledgeNote, KnowledgeSearchHit, WorkflowRun, WorkflowTemplate } from '../shared/types';
 import { macAppPath } from './platform';
@@ -20,6 +20,23 @@ function copyIfChanged(from: string, to: string): void {
     /* absente : on copie */
   }
   copyFileSync(from, to);
+}
+
+/** Coffre lié en lecture seule : toute écriture est refusée (le dossier de l'utilisateur reste intact). */
+export const KNOWLEDGE_READ_ONLY = "Coffre lié en lecture seule : le hub n'y écrit rien. Coche « Autoriser le hub à écrire dans ce coffre » dans Réglages › Base de connaissances pour l'autoriser.";
+/** Coffre lié dont le dossier est introuvable. */
+export const KNOWLEDGE_MISSING = 'Dossier du coffre introuvable (disque débranché, dossier déplacé ou renommé) : utilise « Localiser » ou « Retirer » dans Réglages › Base de connaissances.';
+/** Coffre lié : fichiers .md plus gros que ça ignorés (ni indexés, ni lus). */
+export const LINKED_MAX_NOTE_BYTES = 2 * 1024 * 1024;
+/** Dossiers jamais parcourus dans un coffre lié (en plus de tout dossier ou fichier caché). */
+const LINKED_SKIP_DIRS = new Set(['node_modules']);
+
+/** Options d'une base qui est un coffre lié (dossier existant ailleurs sur le PC). */
+export interface KnowledgeOptions {
+  /** Coffre lié : jamais de création de dossiers ni de note d'accueil, exclusions, garde-fous de lecture. */
+  linked?: boolean;
+  /** Coffre lié : lecture seule en ce moment (relu à chaque écriture, le réglage peut changer). */
+  readOnly?: () => boolean;
 }
 
 const TRASH = '.corbeille';
@@ -96,8 +113,22 @@ export class Knowledge {
     private getVault: () => string,
     private onChange: (kind: 'notes' | 'templates') => void,
     private canWrite: () => boolean = () => true,
+    private opts: KnowledgeOptions = {},
   ) {
     this.ensureVault();
+  }
+
+  get linked(): boolean {
+    return !!this.opts.linked;
+  }
+
+  get readOnly(): boolean {
+    return !!this.opts.linked && (this.opts.readOnly?.() ?? true);
+  }
+
+  /** Coffre lié dont le dossier n'existe plus. */
+  get missing(): boolean {
+    return !!this.opts.linked && !existsSync(this.dir);
   }
 
   get dir(): string {
@@ -105,11 +136,16 @@ export class Knowledge {
   }
 
   private guardWrite(): void {
+    if (this.opts.linked) {
+      if (this.readOnly) throw new Error(KNOWLEDGE_READ_ONLY);
+      if (this.missing) throw new Error(KNOWLEDGE_MISSING);
+    }
     if (!this.canWrite()) throw new Error(KNOWLEDGE_UNAVAILABLE);
   }
 
   /** Crée le vault (Accueil.md + dossiers) s'il n'existe pas encore. Ne réécrit rien s'il existe déjà. */
   ensureVault(): void {
+    if (this.opts.linked) return; // coffre lié : on n'écrit jamais rien dans le dossier de l'utilisateur à l'ouverture
     if (!this.canWrite()) return;
     const dir = this.dir;
     const fresh = !existsSync(dir);
@@ -152,8 +188,22 @@ export class Knowledge {
       return;
     }
     for (const e of entries) {
-      if (e.name.startsWith('.')) continue; // .obsidian, .corbeille, dossiers cachés
+      if (e.name.startsWith('.')) continue; // .obsidian, .trash, .git, .corbeille, dossiers cachés
       const full = join(dir, e.name);
+      if (this.opts.linked) {
+        // Coffre lié : pas de lien symbolique (il pourrait faire sortir du coffre), pas de node_modules, pas de gros fichier.
+        if (e.isSymbolicLink()) continue;
+        if (e.isDirectory()) {
+          if (!LINKED_SKIP_DIRS.has(e.name.toLowerCase())) this.walk(full, out);
+        } else if (e.isFile() && e.name.toLowerCase().endsWith('.md')) {
+          try {
+            if (statSync(full).size <= LINKED_MAX_NOTE_BYTES) out.push(full);
+          } catch {
+            /* illisible : ignoré */
+          }
+        }
+        continue;
+      }
       if (e.isDirectory()) this.walk(full, out);
       else if (e.isFile() && e.name.toLowerCase().endsWith('.md')) out.push(full);
     }
@@ -178,9 +228,29 @@ export class Knowledge {
   }
 
   readNote(path: string): string {
-    const { abs } = this.resolveNote(path);
+    const { abs, rel } = this.resolveNote(path);
+    if (this.opts.linked) this.guardLinkedRead(abs, rel);
     if (!existsSync(abs)) throw new Error(`Note introuvable : ${path}`);
     return readFileSync(abs, 'utf8');
+  }
+
+  /** Coffre lié : refuse les dossiers exclus, les liens symboliques sortant du coffre et les fichiers trop gros. */
+  private guardLinkedRead(abs: string, rel: string): void {
+    if (this.missing) throw new Error(KNOWLEDGE_MISSING);
+    if (rel.split('/').some((p) => p.startsWith('.') || LINKED_SKIP_DIRS.has(p.toLowerCase()))) {
+      throw new Error(`Note introuvable : ${rel}`);
+    }
+    if (!existsSync(abs)) return;
+    let root: string;
+    let real: string;
+    try {
+      root = realpathSync(this.dir);
+      real = realpathSync(abs);
+    } catch {
+      throw new Error(`Note introuvable : ${rel}`);
+    }
+    if (!(real + sep).toLowerCase().startsWith(root.toLowerCase() + sep)) throw new Error('Chemin refusé : il sort du coffre');
+    if (statSync(real).size > LINKED_MAX_NOTE_BYTES) throw new Error(`Note trop volumineuse (plus de 2 Mo) : ${rel}`);
   }
 
   writeNote(path: string, content: string): KnowledgeNote {
@@ -261,13 +331,21 @@ export class Knowledge {
 
   /** Phrase ajoutée au prompt des IA qui lisent elles-mêmes les fichiers (Claude). */
   promptHint(): string {
+    if (this.opts.linked && this.readOnly) {
+      return `📚 Coffre de notes de l'utilisateur (notes Markdown, LECTURE SEULE : n'y modifie ni ne crée aucun fichier) : ${this.dir}. Consulte-le si c'est utile.`;
+    }
     return `📚 Base de connaissances de l'utilisateur (notes Markdown, lecture seule conseillée) : ${this.dir}. Consulte-la si c'est utile.`;
   }
 
   info(): KnowledgeInfo {
     const files: string[] = [];
     this.walk(this.dir, files);
-    return { vaultDir: resolve(this.dir), noteCount: files.length, obsidianInstalled: this.obsidianInstalled() };
+    return {
+      vaultDir: resolve(this.dir),
+      noteCount: files.length,
+      obsidianInstalled: this.obsidianInstalled(),
+      ...(this.opts.linked ? { linked: true, readOnly: this.readOnly, missing: this.missing } : {}),
+    };
   }
 
   /** Détection en lecture seule (aucune modification de la config d'Obsidian). */

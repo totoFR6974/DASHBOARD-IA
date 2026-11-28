@@ -7,7 +7,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync 
 import { totalmem } from 'node:os';
 import { join } from 'node:path';
 import type { EmbedModelInfo, SemanticHit, SemanticStatus } from '../shared/types';
-import type { Knowledge } from './knowledge';
+import { KNOWLEDGE_MISSING, type Knowledge } from './knowledge';
 
 /** Modèles d'embeddings proposés (licences et tailles vérifiées sur ollama.com / Hugging Face). */
 export const EMBED_MODELS: EmbedModelInfo[] = [
@@ -354,6 +354,11 @@ export class SemanticIndex {
   private async doIndex(baseId: string, kb: Knowledge, full: boolean): Promise<void> {
     const model = this.host.model();
     this.errors.delete(baseId);
+    // Coffre lié introuvable (disque débranché…) : tous les fichiers sembleraient supprimés ; on garde l'index tel quel.
+    if (kb.missing) {
+      this.errors.set(baseId, KNOWLEDGE_MISSING);
+      return;
+    }
     const prev = this.load(baseId)?.file;
     const reuse = !full && prev && prev.model === model ? prev.notes : {};
     const file: IndexFile = { version: INDEX_VERSION, model, dim: 0, indexedAt: Date.now(), notes: {} };
