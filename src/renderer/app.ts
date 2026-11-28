@@ -12,6 +12,7 @@ import { cutoutButton, initCutout, isCutout, onCutoutRequest, onCutoutStatus, re
 import { initImageViewer, openImageViewer } from './image-viewer';
 import { clearSemanticQuery, initSemanticSearch, renderSemanticResults } from './semantic-search';
 import { initVaultSync, invalidateSyncConflicts, renderKnowledgeLocation, syncConflictBadge } from './vault-sync';
+import { addLinkedButton, baseOptionLabel, convBaseHint, initLinkedVaults, linkedBadges, linkedBanner, renderLinkedSettings } from './linked-vaults';
 import { attachBusy, attachmentChips, clearPending, initAttachments, pendingImages, renderAttachStrip, renderVisionSettings, restorePending } from './attachments';
 import { hydrateIcons, icon, iconSelect, iconText, type IconName } from './icons';
 import { initModules, moduleHintForError, moduleOptionsBox, openModuleCard, renderModulesSettings } from './module-offer';
@@ -3823,7 +3824,7 @@ function renderKnowledgeSide(): void {
   results.classList.add('hidden');
   tree.classList.remove('hidden');
   if (!state.kn.notes.length) {
-    tree.replaceChildren(h('div', { class: 'muted', style: 'padding:10px;font-size:13px' }, 'Aucune note. Crée la première avec « + Note ».'));
+    tree.replaceChildren(h('div', { class: 'muted', style: 'padding:10px;font-size:13px' }, state.kn.info?.linked ? 'Aucune note Markdown trouvée dans ce coffre.' : 'Aucune note. Crée la première avec « + Note ».'));
     return;
   }
   tree.replaceChildren(...treeNodes(buildTree(state.kn.notes), '', 0));
@@ -3869,7 +3870,7 @@ function convBaseSelect(conv: Conversation, withNote = true): HTMLElement {
     'select',
     { class: 'conv-base-select', title: 'Base de connaissances liée à cette discussion (sa note y est créée et tenue à jour)' },
     current ? null : h('option', { value: '', selected: true }, 'Base du dossier'),
-    ...bases.map((b) => h('option', { value: b.id, selected: b.id === current }, b.name)),
+    ...bases.map((b) => h('option', { value: b.id, selected: b.id === current }, b.linked ? `${b.name} · coffre lié${b.readOnly ? ', lecture seule' : ''}${b.missing ? ', introuvable' : ''}` : b.name)),
   );
   sel.addEventListener('change', async () => {
     if (!sel.value) return;
@@ -3880,6 +3881,12 @@ function convBaseSelect(conv: Conversation, withNote = true): HTMLElement {
     }
   });
   const wrap = h('span', { class: 'conv-base' }, iconSelect('books', sel));
+  // Coffre lié en lecture seule : la note de la discussion est écrite ailleurs (indiqué ici).
+  const hint = convBaseHint(
+    bases.find((b) => b.id === current),
+    conv.knowledgeNoteBase ? bases.find((b) => b.id === conv.knowledgeNoteBase) : undefined,
+  );
+  if (hint) wrap.append(hint);
   if (withNote && conv.knowledgeNote) {
     wrap.append(
       h(
@@ -3898,7 +3905,7 @@ function knBaseSelect(): HTMLElement {
     'select',
     { id: 'kn-base', class: 'kn-base-select', title: 'Base de connaissances affichée' },
     ...(state.kn.bases.length ? state.kn.bases : [{ id: 'hub', name: 'Hub', noteCount: 0 } as KnowledgeBaseInfo]).map((b) =>
-      h('option', { value: b.id, selected: b.id === state.kn.base }, `${b.name}${b.folderPath ? ' · dossier' : ''} (${b.noteCount})`),
+      h('option', { value: b.id, selected: b.id === state.kn.base }, baseOptionLabel(b)),
     ),
   );
   sel.addEventListener('change', async () => {
@@ -3947,34 +3954,50 @@ function renderKnowledgeMain(): void {
     knBaseSelect(),
     h('span', { class: 'kn-vault muted', title: info?.vaultDir ?? '' }, info?.vaultDir ?? ''),
     h('span', { class: 'muted', id: 'kn-count' }, info ? `${info.noteCount} note(s)` : ''),
+    ...linkedBadges(info),
     syncConflictBadge(), // « N conflits de synchronisation » (vault-sync.ts), caché s'il n'y en a pas
     h('span', { class: 'spacer' }),
     knDiscussionLink(),
     obsidianBtn(state.kn.current ?? undefined),
+    addLinkedButton(), // « Ajouter un coffre existant… » (linked-vaults.ts)
     h('button', { type: 'button', class: 'btn small', id: 'kn-open-folder', onclick: () => info && void hub.openPath(info.vaultDir) }, iconText('folder', 'Dossier')),
   );
+  // Coffre lié : bandeau (lecture seule / introuvable) ; en lecture seule, ni création ni modification.
+  const ro = !!info?.readOnly || !!info?.missing;
+  const banner = linkedBanner(info, state.kn.bases.find((b) => b.id === state.kn.base));
+  ($('kn-new-btn') as HTMLButtonElement).disabled = ro;
+  if (ro && state.kn.mode === 'edit') state.kn.mode = 'preview';
   const path = state.kn.current;
   if (!path) {
     main.replaceChildren(
       head,
+      ...(banner ? [banner] : []),
       h(
         'div',
         { class: 'empty' },
-        h('h3', {}, 'Ta base de connaissances'),
-        h(
-          'p',
-          {},
-          'Des notes Markdown propres au hub, séparées de tes autres coffres. Les IA les consultent quand tu actives ',
-          icon('books'),
-          ' dans une discussion ou un workflow, et les comptes rendus de workflows peuvent y être enregistrés. Ce dossier est aussi un coffre Obsidian.',
-        ),
-        h('button', { class: 'btn primary', onclick: () => openNewNoteRow() }, '+ Créer une note'),
+        h('h3', {}, info?.linked ? 'Coffre lié' : 'Ta base de connaissances'),
+        info?.linked
+          ? h(
+              'p',
+              {},
+              'Dossier de notes branché sur place : ses fichiers restent là où ils sont. Choisis une note dans la liste pour la lire ; les IA le consultent quand tu actives ',
+              icon('books'),
+              ' dans une discussion et que tu choisis ce coffre.',
+            )
+          : h(
+              'p',
+              {},
+              'Des notes Markdown propres au hub, séparées de tes autres coffres. Les IA les consultent quand tu actives ',
+              icon('books'),
+              ' dans une discussion ou un workflow, et les comptes rendus de workflows peuvent y être enregistrés. Ce dossier est aussi un coffre Obsidian.',
+            ),
+        ro ? null : h('button', { class: 'btn primary', onclick: () => openNewNoteRow() }, '+ Créer une note'),
       ),
     );
     return;
   }
 
-  const pathInput = h('input', { id: 'kn-path', class: 'kn-path', value: path.replace(/\.md$/i, ''), title: 'Chemin de la note dans la base : modifie-le pour renommer ou déplacer la note' });
+  const pathInput = h('input', { id: 'kn-path', class: 'kn-path', value: path.replace(/\.md$/i, ''), readOnly: ro, title: ro ? 'Coffre en lecture seule' : 'Chemin de la note dans la base : modifie-le pour renommer ou déplacer la note' });
   pathInput.addEventListener('keydown', (e) => {
     if (e.key === 'Enter') {
       e.preventDefault();
@@ -4004,10 +4027,10 @@ function renderKnowledgeMain(): void {
     'div',
     { class: 'kn-note-bar' },
     pathInput,
-    h('div', { class: 'seg kn-mode' }, modeBtn('edit', 'Édition', 'kn-mode-edit'), modeBtn('preview', 'Aperçu', 'kn-mode-preview')),
+    ro ? null : h('div', { class: 'seg kn-mode' }, modeBtn('edit', 'Édition', 'kn-mode-edit'), modeBtn('preview', 'Aperçu', 'kn-mode-preview')),
     h('span', { id: 'kn-status', class: `kn-status muted small ${state.kn.dirty ? 'dirty' : ''}` }, knStatusText()),
     state.kn.mode === 'edit' ? micButton(() => document.getElementById('kn-editor') as HTMLTextAreaElement | null, 'small') : null,
-    h('button', { type: 'button', class: 'btn ghost small', id: 'kn-delete', title: 'Mettre la note à la corbeille (dossier .corbeille du vault, récupérable)', onclick: () => void deleteCurrentNote() }, icon('trash')),
+    ro ? null : h('button', { type: 'button', class: 'btn ghost small', id: 'kn-delete', title: 'Mettre la note à la corbeille (dossier .corbeille du vault, récupérable)', onclick: () => void deleteCurrentNote() }, icon('trash')),
   );
 
   let body: HTMLElement;
@@ -4036,7 +4059,7 @@ function renderKnowledgeMain(): void {
       void openWikiLink(a.dataset.note ?? '');
     });
   }
-  main.replaceChildren(head, bar, body);
+  main.replaceChildren(head, ...(banner ? [banner] : []), bar, body);
 }
 
 function markNoteDirty(): void {
@@ -4098,6 +4121,10 @@ async function openWikiLink(name: string): Promise<void> {
 }
 
 function openNewNoteRow(): void {
+  if (state.kn.info?.readOnly || state.kn.info?.missing) {
+    toast('Ce coffre lié est en lecture seule : choisis une autre base pour créer une note.');
+    return;
+  }
   if (state.view !== 'knowledge') setView('knowledge');
   const row = $('kn-new-row');
   row.classList.remove('hidden');
@@ -4114,6 +4141,7 @@ function closeNewNoteRow(): void {
 async function createNote(name: string): Promise<void> {
   const raw = name.trim();
   if (!raw) return;
+  if (state.kn.info?.readOnly || state.kn.info?.missing) return toast('Ce coffre lié est en lecture seule : aucune note n’y est créée.');
   let path = normNotePath(raw.includes('/') ? raw : `Notes/${raw}`);
   if (!path) return;
   if (noteExists(path)) {
@@ -4232,6 +4260,7 @@ async function renderKnowledgeCard(): Promise<void> {
     ),
   );
   void renderKnowledgeLocation(); // « Emplacement des bases de connaissances » (vault-sync.ts)
+  void renderLinkedSettings(); // « Coffres existants » (linked-vaults.ts)
 }
 
 function renderImageCard(): void {
@@ -6204,6 +6233,31 @@ function bindUi(): void {
     rerenderSide: () => renderKnowledgeSide(),
   });
   initVaultSync({ hub, toast: (msg) => toast(msg), openNoteIn: (baseId, path) => void openNoteIn(baseId, path) });
+  initLinkedVaults({
+    hub,
+    toast: (msg) => toast(msg),
+    changed: async (selectId) => {
+      await loadKnowledgeBases();
+      if (selectId && state.view === 'knowledge') state.kn.base = selectId;
+      if (state.view === 'knowledge') {
+        state.kn.current = null;
+        await renderKnowledge(true);
+      } else if (state.view === 'chat') renderChat();
+      void renderKnowledgeCard();
+    },
+    open: (id) => {
+      state.kn.base = id;
+      state.kn.current = null;
+      setView('knowledge');
+      void renderKnowledge(true);
+    },
+    baseGone: (id) => {
+      if (state.kn.base === id) {
+        state.kn.base = 'hub';
+        state.kn.current = null;
+      }
+    },
+  });
   // Accès à distance et pilotage d'autres hubs : réglages de CET ordinateur, absents d'une fenêtre de pilotage.
   if (!REMOTE_NAME) {
     initMobileSettings(hub, toast);

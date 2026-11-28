@@ -15,6 +15,7 @@ import { smokeFakeClaude } from './smoke-fakeclaude';
 import { smokeAppearance } from './smoke-appearance';
 import { smokeOllamaUpdate } from './smoke-ollama-update';
 import { smokeVaultSync } from './smoke-vaultsync';
+import { smokeLinked } from './smoke-linked';
 import { smokeMobile } from './smoke-mobile';
 import { smokeRemote } from './smoke-remote';
 import { smokeAgents } from './smoke-agents';
@@ -576,6 +577,7 @@ export async function runSmoke(win: BrowserWindow, outDir: string, getWeb: () =>
   if (only === 'workflow') return smokeWorkflow(shot, js);
   if (only === 'knowledge') return smokeKnowledge(shot, js);
   if (only === 'vaultsync') return smokeVaultSync(win, outDir, shot, js);
+  if (only === 'linked') return smokeLinked(outDir, shot, js);
   if (only === 'search') return smokeSearch(shot, js);
   if (only === 'ui') {
     await smokeShell(shot, js);
