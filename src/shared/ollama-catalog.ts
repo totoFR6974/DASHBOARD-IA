@@ -295,7 +295,7 @@ export function parseOllamaModelName(input: unknown): ParsedModelName {
   if (/^[a-z][a-z0-9+.-]*:\/\//i.test(raw) || raw.includes('\\')) {
     return { ok: false, error: 'Indique seulement le nom du modèle (ex. qwen3:8b), pas une adresse web.' };
   }
-  if (raw.includes('..') || raw.startsWith('/') || raw.endsWith('/')) return { ok: false, error: 'Nom de modèle invalide.' };
+  if (raw.includes('..') || raw.startsWith('/') || raw.endsWith('/')) return { ok: false, error: 'Nom de modèle invalide : pas de « .. », et pas de « / » au début ou à la fin.' };
   const colon = raw.indexOf(':');
   if (colon >= 0 && raw.indexOf(':', colon + 1) >= 0) return { ok: false, error: 'Nom de modèle invalide : un seul « : » est permis (nom:tag).' };
   const path = colon >= 0 ? raw.slice(0, colon) : raw;

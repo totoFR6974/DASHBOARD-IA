@@ -14,7 +14,8 @@ import { clearSemanticQuery, initSemanticSearch, renderSemanticResults } from '.
 import { initVaultSync, invalidateSyncConflicts, renderKnowledgeLocation, syncConflictBadge } from './vault-sync';
 import { attachBusy, attachmentChips, clearPending, initAttachments, pendingImages, renderAttachStrip, renderVisionSettings, restorePending } from './attachments';
 import { hydrateIcons, icon, iconSelect, iconText, type IconName } from './icons';
-import { initModules, moduleHintForError, moduleOptionsBox, openModuleCard, renderModulesSettings } from './module-offer';
+import { initModules, moduleHintForError, moduleOptionsBox, openModuleCard, openOllamaCatalog, renderModulesSettings } from './module-offer';
+import { initOllamaCatalog, renderOllamaCatalog } from './ollama-catalog-ui';
 import { wikiLinks } from './wikilinks';
 import { initMobileSettings, refreshMobileSettings } from './mobile-settings';
 import { initRemoteSettings } from './remote-settings';
@@ -4435,6 +4436,7 @@ async function renderSettings(): Promise<void> {
   // Réglages › Modules complémentaires : une carte par module ; les « Options » de chaque carte sont remplies
   // ci-dessous par chaque module (dictée, vision, détourage, images) — d'où la création des cartes en premier.
   renderModulesSettings($('modules-settings-body'));
+  renderOllamaCatalog($('ollama-catalog'));
   const form = $<HTMLFormElement>('settings-form');
   for (const [k, v] of Object.entries(s)) {
     const field = form.elements.namedItem(k) as HTMLInputElement | HTMLSelectElement | null;
@@ -6210,6 +6212,8 @@ function bindUi(): void {
     initRemoteSettings(hub, toast);
   }
   initOllamaUpdate({ hub, toast: (msg) => toast(msg) });
+  initOllamaCatalog({ hub });
+  $('ollama-add-model').addEventListener('click', () => openOllamaCatalog());
   $('kn-new-btn').addEventListener('click', () => openNewNoteRow());
   $('kn-new-cancel').addEventListener('click', () => closeNewNoteRow());
   const createFromRow = () => {

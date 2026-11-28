@@ -55,9 +55,9 @@ export function sizeText(m: ModuleInfo): string {
   return `${m.approx ? '≈ ' : ''}${fmtSize(m.downloadBytes)}`;
 }
 
-const cleanErr = (err: unknown) => String((err as any)?.message ?? err).replace(/^Error invoking remote method '[^']+': (Error: )?/, '');
+export const cleanErr = (err: unknown) => String((err as any)?.message ?? err).replace(/^Error invoking remote method '[^']+': (Error: )?/, '');
 
-function el<K extends keyof HTMLElementTagNameMap>(tag: K, attrs: Record<string, any> = {}, ...children: (Node | string | null | undefined | false)[]): HTMLElementTagNameMap[K] {
+export function el<K extends keyof HTMLElementTagNameMap>(tag: K, attrs: Record<string, any> = {}, ...children: (Node | string | null | undefined | false)[]): HTMLElementTagNameMap[K] {
   const e = document.createElement(tag);
   for (const [k, v] of Object.entries(attrs)) {
     if (v === undefined || v === null || v === false) continue;
@@ -408,10 +408,24 @@ export function renderModulesSettings(box: HTMLElement): void {
           el('div', { class: `mod-options ${openOptions.has(id) ? '' : 'hidden'}`, id: IDS[id].body }),
         ),
       ),
+      // Bloc « Ajouter un modèle Ollama » : rempli par ollama-catalog-ui.ts (renderOllamaCatalog).
+      el('div', { class: 'oc-card', id: 'ollama-catalog' }),
     );
   }
   for (const m of cache.values()) patchCard(m);
   void refreshModules().catch(() => undefined);
+}
+
+/** Affiche le bloc « Ajouter un modèle Ollama » des Réglages (depuis le lien de la section Ollama ou de la carte de discussion). */
+export function openOllamaCatalog(): void {
+  deps.openSettings();
+  window.setTimeout(() => {
+    const card = document.getElementById('ollama-catalog');
+    if (!card) return;
+    card.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    card.classList.add('flash');
+    window.setTimeout(() => card.classList.remove('flash'), 1600);
+  }, 150);
 }
 
 /** Corps « Options » d'un module (rendu par le module lui-même : voice.ts, cutout.ts, attachments.ts, app.ts…). */
@@ -534,7 +548,12 @@ function patchCard(m: ModuleInfo): void {
 function renderChatOptions(box: HTMLElement, m: ModuleInfo): void {
   box.replaceChildren(
     el('div', { class: 'small' }, m.state === 'installed' ? `Modèles de discussion installés : ${m.variantLabel}.` : `Conseillé pour ce PC : ${m.variant}.`),
-    el('p', { class: 'muted small' }, 'Pour changer de modèle ou en ajouter un autre : assistant d’installation › Modèle local. Le hub ne supprime jamais tes modèles Ollama.'),
+    el(
+      'p',
+      { class: 'muted small' },
+      'Pour ajouter, mettre à jour ou supprimer un modèle : bloc « Ajouter un modèle Ollama » juste en dessous. Le hub ne supprime un modèle que si tu le demandes et le confirmes. ',
+      el('button', { type: 'button', class: 'btn ghost small', id: 'mod-chat-open-catalog', onclick: () => openOllamaCatalog() }, 'Aller au bloc ↓'),
+    ),
   );
 }
 
