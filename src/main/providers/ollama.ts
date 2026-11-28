@@ -1,5 +1,7 @@
 // Connecteur Ollama : modèles locaux sur ta carte graphique, gratuits, illimités, rien ne sort du PC.
 import { readFileSync, statSync } from 'node:fs';
+import { request as httpRequest, type IncomingMessage } from 'node:http';
+import { request as httpsRequest } from 'node:https';
 import type { ProviderInfo } from '../../shared/types';
 import { CancelledError, type Provider, type RunContext, type RunResult } from './provider';
 
@@ -99,29 +101,28 @@ export class OllamaProvider implements Provider {
       })
       .reverse();
     const started = Date.now();
-    let res: Response;
+    let res: IncomingMessage;
     try {
-      res = await fetch(this.url('/api/chat'), {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+      res = await postStream(
+        this.url('/api/chat'),
         // Contexte TOUJOURS fixé par le hub : 8192 tokens (historique, consignes de l'agent, notes ; une capture d'écran
         // en coûte 1 000 à 2 500), plus si des fichiers sont joints (ctx.numCtx, 32k au plus). Sans ça, le réglage global
         // d'Ollama s'applique : poussé au maximum (curseur « Context length » à 256k), qwen3:14b réserve 40 960 tokens,
         // ne tient plus sur une carte de 16 Go et déborde sur le processeur et la RAM (lent, CPU à fond).
         // Même valeur à chaque message : le modèle n'est pas rechargé.
-        body: JSON.stringify({
+        JSON.stringify({
           model: ctx.model,
           messages,
           stream: true,
           options: { num_ctx: chatContextSize(ctx.numCtx) },
         }),
-        signal: ctx.signal,
-      });
+        ctx.signal,
+      );
     } catch (err: any) {
       if (ctx.signal.aborted) throw new CancelledError();
-      throw new Error(`Ollama injoignable : ${err.message}`);
+      throw ollamaNetworkError(err, false);
     }
-    if (!res.ok || !res.body) throw new Error(`Ollama a répondu ${res.status} : ${await res.text().catch(() => '')}`);
+    if (!res.statusCode || res.statusCode >= 400) throw new Error(`Ollama a répondu ${res.statusCode} : ${await readAll(res).catch(() => '')}`);
 
     let output = '';
     let thinkingNoted = false;
@@ -129,7 +130,7 @@ export class OllamaProvider implements Provider {
     const decoder = new TextDecoder();
     let buffer = '';
     try {
-      for await (const chunk of res.body as any as AsyncIterable<Uint8Array>) {
+      for await (const chunk of res as AsyncIterable<Buffer>) {
         buffer += decoder.decode(chunk, { stream: true });
         let idx: number;
         while ((idx = buffer.indexOf('\n')) >= 0) {
@@ -156,9 +157,9 @@ export class OllamaProvider implements Provider {
           }
         }
       }
-    } catch (err) {
+    } catch (err: any) {
       if (ctx.signal.aborted) throw new CancelledError();
-      throw err;
+      throw isNetworkError(err) ? ollamaNetworkError(err, true) : err;
     }
     return { output, usage };
   }
@@ -186,6 +187,63 @@ function imageBase64(path: string): string | null {
   } catch {
     return null;
   }
+}
+
+/** Test : reçoit le corps de chaque requête /api/chat (smoke). */
+export const ollamaTestHooks: { onChatRequest?: (body: string) => void } = {};
+
+/**
+ * POST en flux vers Ollama, SANS délai côté client. Le fetch de Node abandonne si les en-têtes de la réponse
+ * mettent plus de 5 minutes à arriver (« fetch failed ») : or Ollama ne répond qu'au premier mot, après le
+ * chargement du modèle et la lecture du message, ce qui dépasse ce délai sur une petite carte graphique ou si le
+ * modèle déborde sur le processeur. L'annulation passe par `signal` (bouton ■).
+ */
+function postStream(url: string, body: string, signal: AbortSignal): Promise<IncomingMessage> {
+  ollamaTestHooks.onChatRequest?.(body);
+  return new Promise((resolve, reject) => {
+    const u = new URL(url);
+    const req = (u.protocol === 'https:' ? httpsRequest : httpRequest)(
+      u,
+      { method: 'POST', headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) }, signal },
+      resolve,
+    );
+    req.on('error', reject);
+    req.end(body);
+  });
+}
+
+async function readAll(res: IncomingMessage): Promise<string> {
+  let text = '';
+  for await (const chunk of res as AsyncIterable<Buffer>) text += chunk.toString('utf8');
+  return text.slice(0, 2000);
+}
+
+const NETWORK_CODES = ['ECONNREFUSED', 'ECONNRESET', 'EPIPE', 'ETIMEDOUT', 'EHOSTUNREACH', 'ENETUNREACH', 'ENOTFOUND', 'EAI_AGAIN', 'ECONNABORTED'];
+
+function errorCode(err: any): string {
+  return String(err?.code ?? err?.cause?.code ?? '');
+}
+
+/** Erreur de connexion (et pas une erreur renvoyée par Ollama dans sa réponse). */
+export function isNetworkError(err: any): boolean {
+  const code = errorCode(err);
+  return NETWORK_CODES.includes(code) || code.startsWith('UND_ERR') || /socket hang up|aborted|other side closed|fetch failed/i.test(String(err?.message ?? ''));
+}
+
+/**
+ * Message clair selon la cause réelle (« fetch failed » seul ne dit rien). `midStream` : la connexion a été coupée
+ * alors que la réponse arrivait déjà.
+ */
+export function ollamaNetworkError(err: any, midStream: boolean): Error {
+  const code = errorCode(err);
+  const raw = [code, err?.cause?.message ?? err?.message].filter(Boolean).join(' · ');
+  let msg: string;
+  if (code === 'ECONNREFUSED') msg = "Ollama ne répond plus (serveur arrêté ou redémarré). Relance Ollama, puis réessaie.";
+  else if (code === 'ENOTFOUND' || code === 'EAI_AGAIN' || code === 'EHOSTUNREACH' || code === 'ENETUNREACH') msg = "adresse d'Ollama introuvable : vérifie l'adresse dans Réglages › IA.";
+  else if (midStream || code === 'ECONNRESET' || code === 'EPIPE' || code === 'UND_ERR_SOCKET' || /socket hang up|other side closed|aborted/i.test(raw))
+    msg = "Ollama a coupé la connexion" + (midStream ? ' pendant la réponse' : '') + " : le modèle s'est sans doute arrêté (mémoire de la carte graphique insuffisante ?). Essaie un modèle plus petit, ou regarde le journal d'Ollama (server.log).";
+  else msg = 'Ollama injoignable.';
+  return new Error(`${msg}${raw ? ` (${raw})` : ''}`);
 }
 
 async function fetchJson(url: string): Promise<any> {

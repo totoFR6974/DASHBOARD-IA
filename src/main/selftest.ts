@@ -18,7 +18,8 @@ import { imagePreset } from './image-models';
 import { macModelChoice } from './providers/comfyui';
 import { findCitedImagePaths } from './cited-images';
 import { approvalDisabled, isLocalOllamaUrl, macLaunchAgentPlist, macOllamaApp } from './ollama-autostart';
-import { chatContextSize } from './providers/ollama';
+import { chatContextSize, OllamaProvider } from './providers/ollama';
+import { createServer } from 'node:http';
 import { isAllowedOllamaDownload, OLLAMA_SETUP_SILENT_ARGS, ollamaUpdateAvailable, pickOllamaRelease } from './ollama-update';
 import { detectExistingComfy, findComfyRoot, unpackedPath } from './image-engine';
 import { isAllowedExternalUrl, recommendModel } from './setup';
@@ -121,6 +122,77 @@ async function testUpdateCheck(): Promise<void> {
   }
 }
 
+/** Connexion à Ollama : faux serveur local (réponse lente, coupure, refus, annulation) ; aucun vrai modèle. */
+async function testOllamaTransport(): Promise<void> {
+  console.log('Connexion à Ollama (faux serveur local)');
+  let mode = 'ok';
+  const server = createServer((req, res) => {
+    let body = '';
+    req.on('data', (c) => (body += c));
+    req.on('end', () => {
+      if (mode === 'cut') return req.socket.destroy();
+      if (mode === '404') {
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        return res.end('{"error":"model \\"inconnu\\" not found"}');
+      }
+      if (mode === 'midcut') {
+        res.writeHead(200, { 'Content-Type': 'application/x-ndjson' });
+        res.write('{"message":{"content":"Bon"},"done":false}\n');
+        return setTimeout(() => req.socket.destroy(), 100);
+      }
+      if (mode === 'hang') return; // ne répond jamais (annulation testée)
+      // Premier mot après un délai (chargement du modèle) : la réponse doit quand même arriver.
+      setTimeout(() => {
+        res.writeHead(200, { 'Content-Type': 'application/x-ndjson' });
+        res.write(`{"message":{"content":"Bonjour ${JSON.parse(body).model}"},"done":false}\n`);
+        res.end('{"message":{"content":" !"},"done":true,"prompt_eval_count":3,"eval_count":2,"total_duration":1000000}\n');
+      }, 1200);
+    });
+  });
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()));
+  const port = (server.address() as { port: number }).port;
+  const provider = new OllamaProvider(() => `http://127.0.0.1:${port}`);
+  (provider as any).caps.set('m', { digest: '', caps: ['completion'] });
+  const ctx = (signal = new AbortController().signal) => ({ prompt: 'salut', model: 'm', history: [], cwd: '.', permission: 'default' as const, signal, onDelta: () => {}, onActivity: () => {} });
+  const tryRun = async (signal?: AbortSignal) => {
+    try {
+      return { ok: await provider.run(ctx(signal)) };
+    } catch (err: any) {
+      return { err: err as Error };
+    }
+  };
+  try {
+    const ok = await tryRun();
+    check(ok.ok?.output === 'Bonjour m !' && ok.ok.usage?.outputTokens === 2, `Ollama : réponse en flux reçue même si le premier mot tarde (${ok.ok?.output ?? ok.err?.message})`);
+    mode = 'cut';
+    const cut = await tryRun();
+    check(/coupé la connexion/.test(cut.err?.message ?? '') && !/fetch failed/.test(cut.err?.message ?? ''), `Ollama : connexion coupée → message clair (${cut.err?.message})`);
+    mode = 'midcut';
+    const mid = await tryRun();
+    check(/coupé la connexion pendant la réponse/.test(mid.err?.message ?? ''), `Ollama : coupure pendant la réponse → message clair (${mid.err?.message})`);
+    mode = '404';
+    const nf = await tryRun();
+    check(/Ollama a répondu 404/.test(nf.err?.message ?? '') && /not found/.test(nf.err?.message ?? ''), `Ollama : erreur renvoyée par Ollama affichée telle quelle (${nf.err?.message})`);
+    mode = 'hang';
+    const ac = new AbortController();
+    setTimeout(() => ac.abort(), 300);
+    const cancelled = await tryRun(ac.signal);
+    check(cancelled.err?.name === 'CancelledError' || /annul/i.test(cancelled.err?.message ?? ''), `Ollama : bouton ■ (annulation) pendant l'attente du premier mot (${cancelled.err?.name} ${cancelled.err?.message})`);
+  } finally {
+    server.closeAllConnections();
+    server.close();
+  }
+  const refused = new OllamaProvider(() => 'http://127.0.0.1:1');
+  (refused as any).caps.set('m', { digest: '', caps: ['completion'] });
+  let refusedMsg = '';
+  try {
+    await refused.run(ctx());
+  } catch (err: any) {
+    refusedMsg = err.message;
+  }
+  check(/ne répond plus/.test(refusedMsg) && /ECONNREFUSED/.test(refusedMsg), `Ollama : serveur arrêté → « ne répond plus » (${refusedMsg})`);
+}
+
 /** 7za dans l'appli packagée + ComfyUI déjà installé ailleurs (aucun téléchargement, aucun appel d'IA). */
 async function testImageFix(): Promise<void> {
   console.log('Correctif images (7za packagé, ComfyUI existant)');
@@ -182,6 +254,7 @@ async function main(): Promise<void> {
   if (process.env.SELFTEST_ONLY === 'update') return testUpdateCheck();
   // SELFTEST_ONLY=imagefix : 7za depuis app.asar.unpacked, ComfyUI déjà installé (dossier choisi / détecté).
   if (process.env.SELFTEST_ONLY === 'imagefix') return testImageFix();
+  if (process.env.SELFTEST_ONLY === 'ollamanet') return testOllamaTransport();
   // Migration
   console.log('Migration');
   const legacy = hub.listConversations().find((c) => c.id === 'legacy-1');
@@ -191,6 +264,7 @@ async function main(): Promise<void> {
   check(!!legacy && !('providerId' in legacy) && !!legacy.cwd && !!legacy.permission, 'anciens champs supprimés, cwd/permission remplis');
 
   testPortability();
+  await testOllamaTransport();
   await testClaudeLogs();
   await testClaudeArchive();
   testKnowledgeBasics();

@@ -13,6 +13,7 @@ import { join } from 'node:path';
 import { deflateRawSync } from 'node:zlib';
 import { attachmentDisplayName, classifyFile, filesForModel, isRiskyFile, safeFileName } from './attachment-files';
 import { buildClaudeInvocation } from './providers/claude';
+import { ollamaTestHooks } from './providers/ollama';
 
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -146,11 +147,7 @@ export async function smokeFiles(win: BrowserWindow, outDir: string, shot: (name
   // ---------- 2. Discussion Ollama ----------
   // Requêtes envoyées à Ollama relues au passage (process principal) : rien n'est modifié.
   const sent: any[] = [];
-  const realFetch = globalThis.fetch;
-  globalThis.fetch = (async (input: any, init?: any) => {
-    if (String(input?.url ?? input).includes('/api/chat') && typeof init?.body === 'string') sent.push(JSON.parse(init.body));
-    return realFetch(input, init);
-  }) as typeof fetch;
+  ollamaTestHooks.onChatRequest = (body) => sent.push(JSON.parse(body));
 
   try {
     const b64 = (b: Buffer) => b.toString('base64');
@@ -343,7 +340,7 @@ export async function smokeFiles(win: BrowserWindow, outDir: string, shot: (name
       }
     }
   } finally {
-    globalThis.fetch = realFetch;
+    delete ollamaTestHooks.onChatRequest;
   }
 
   const failed = Object.entries(results).filter(([, ok]) => !ok).map(([n]) => n);
