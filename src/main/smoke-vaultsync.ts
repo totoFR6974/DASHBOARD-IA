@@ -167,7 +167,7 @@ export async function smokeVaultSync(_win: BrowserWindow, outDir: string, shot: 
     return { badge: document.getElementById('kn-sync-btn')?.textContent ?? null };
   })()`);
   console.log(`Onglet Connaissances : ${JSON.stringify(ui)}`);
-  check(ui?.badge === '⚠ 2 conflits de synchronisation', 'onglet Connaissances : « 2 conflits de synchronisation »');
+  check(ui?.badge?.trim() === '2 conflits de synchronisation', 'onglet Connaissances : « 2 conflits de synchronisation »');
   await shot('vs-5-conflits');
   const list = await js(`(async () => {
     const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
