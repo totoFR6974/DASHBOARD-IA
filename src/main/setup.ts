@@ -7,6 +7,7 @@ import { createWriteStream, existsSync, mkdirSync, mkdtempSync, readFileSync, rm
 import { tmpdir, totalmem } from 'node:os';
 import { dirname, join } from 'node:path';
 import type { OllamaUpdateInfo, ProviderInfo, SetupProgress, SetupStatus } from '../shared/types';
+import { parseOllamaModelName, readablePullError } from '../shared/ollama-catalog';
 import { obsidianStatus } from './obsidian';
 import { ensureOllamaAutostart, isLocalOllamaUrl, launchOllama, macOllamaApp } from './ollama-autostart';
 import {
@@ -28,6 +29,9 @@ import { brewPath, detectAppleChip, findInPath, firstExisting, killProcessTree, 
 const EXTERNAL_HOSTS = new Set([
   'ollama.com',
   'www.ollama.com',
+  // Pages de modèles Hugging Face (catalogue de modèles Ollama › recherche de GGUF).
+  'huggingface.co',
+  'www.huggingface.co',
   'claude.ai',
   'www.claude.ai',
   'docs.claude.com',
@@ -642,8 +646,10 @@ export class Setup {
    * la progression lui est envoyée au lieu des événements 'setup' de l'assistant.
    */
   async pullModel(name: string, onProgress?: (p: SetupProgress) => void): Promise<void> {
-    const model = String(name ?? '').trim();
-    if (!/^[a-z0-9][a-z0-9._\-/]*(:[a-z0-9._\-]+)?$/i.test(model)) throw new Error(`Nom de modèle invalide : ${name}`);
+    // Validation stricte du nom : forme Ollama (nom[:tag]) ou Hugging Face (hf.co/auteur/dépôt[:quantification]).
+    const parsed = parseOllamaModelName(name);
+    if (!parsed.ok) throw new Error(`Nom de modèle invalide : ${String(name ?? '').slice(0, 80)} — ${parsed.error}`);
+    const model = parsed.name;
     if (this.abort) throw new Error('Un téléchargement est déjà en cours');
     this.abort = new AbortController();
     const emit = (p: Omit<SetupProgress, 'task'>) => (onProgress ? onProgress({ task: 'model', ...p }) : this.host.emit({ task: 'model', ...p }));
@@ -677,7 +683,7 @@ export class Setup {
       emit({ state: 'done', message: `${model} est prêt.` });
       await this.host.refreshProviders();
     } catch (err: any) {
-      const message = this.abort?.signal.aborted ? 'Téléchargement annulé' : (err.message ?? String(err));
+      const message = this.abort?.signal.aborted ? 'Téléchargement annulé' : readablePullError(err.message ?? String(err), model);
       emit({ state: 'error', message });
       throw new Error(message);
     } finally {

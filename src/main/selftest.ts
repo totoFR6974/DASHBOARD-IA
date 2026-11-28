@@ -1,9 +1,13 @@
 // Test de bout en bout sans interface : `npm run selftest`.
 // Vérifie les connecteurs, les discussions multi-IA, le contexte partagé, la migration et l'annulation.
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { createServer, type ServerResponse } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { Conversation, Task, WorkflowRun } from '../shared/types';
+import type { AgentRole, Conversation, OllamaPullProgress, Task, WorkflowRun } from '../shared/types';
+import { estimateVramGb, fitFor, fmtGb, isValidOllamaModelName, OLLAMA_CATALOG, OLLAMA_CATALOG_GROUPS, parseOllamaModelName, readablePullError, sameModel } from '../shared/ollama-catalog';
+import { OllamaModels, quantOfGguf } from './ollama-models';
 import { HUB_METHODS } from '../shared/types';
 import { decodeWire, encodeWire, parseHostInput, remoteAttachmentName, remotePathFromHubFileUrl, remoteRoute, REMOTE_DENIED_METHODS } from '../shared/remote-hub';
 import { broadcastAddresses } from './remote-hubs';
@@ -21,7 +25,7 @@ import { approvalDisabled, isLocalOllamaUrl, macLaunchAgentPlist, macOllamaApp }
 import { chatContextSize } from './providers/ollama';
 import { isAllowedOllamaDownload, OLLAMA_SETUP_SILENT_ARGS, ollamaUpdateAvailable, pickOllamaRelease } from './ollama-update';
 import { detectExistingComfy, findComfyRoot, unpackedPath } from './image-engine';
-import { isAllowedExternalUrl, recommendModel } from './setup';
+import { isAllowedExternalUrl, recommendModel, Setup } from './setup';
 import { compareSemver, fetchReleases, isPrereleaseVersion, pickLatestRelease, readableUpdateError } from './update-check';
 import { ClaudeLogs } from './claude-logs';
 import { OBSIDIAN_WINGET_ARGS, obsidianStatus, registerVaults } from './obsidian';
@@ -172,6 +176,8 @@ async function testImageFix(): Promise<void> {
 }
 
 async function main(): Promise<void> {
+  // SELFTEST_ONLY=ollamamodels : seulement le catalogue de modèles Ollama (faux serveur ; aucun appel d'IA ni téléchargement réel).
+  if (process.env.SELFTEST_ONLY === 'ollamamodels') return testOllamaCatalog();
   // SELFTEST_ONLY=images : seulement les images locales et leurs préréglages (aucun appel d'IA ni téléchargement).
   if (process.env.SELFTEST_ONLY === 'images') return testImages();
   // SELFTEST_ONLY=claudelogs : seulement les journaux Claude Code (aucun appel d'IA).
@@ -195,6 +201,7 @@ async function main(): Promise<void> {
   await testClaudeArchive();
   testKnowledgeBasics();
   await testSetup();
+  await testOllamaCatalog();
 
   const providers = await hub.listProviders(true);
   for (const p of providers) console.log(`• ${p.name} : ${p.available ? 'OK' : 'indisponible'} — ${p.detail}`);
@@ -413,6 +420,316 @@ async function testSetup(): Promise<void> {
     badName = true;
   }
   check(badName, 'pullModel refuse un nom de modèle invalide (sans rien télécharger)');
+}
+
+/**
+ * Catalogue de modèles Ollama : validation du nom, liste, badge « tient en VRAM », erreurs lisibles, puis le flux
+ * complet contre un FAUX serveur Ollama et un faux Hugging Face (aucun vrai téléchargement, rien n'est supprimé chez
+ * l'utilisateur). Le vrai Ollama n'est interrogé qu'en lecture seule.
+ */
+async function testOllamaCatalog(): Promise<void> {
+  console.log('\nCatalogue de modèles Ollama');
+  // --- Validation stricte du nom ---
+  const good = ['qwen3:8b', 'qwen3', 'library/qwen3:8b', 'utilisateur/mon-modele:q4_K_M', 'smollm2:135m', 'hf.co/bartowski/Llama-3.2-1B-Instruct-GGUF:Q4_K_M', 'hf.co/bartowski/Llama-3.2-1B-Instruct-GGUF', 'QWEN3:8B'];
+  const bad = ['', '  ', 'qwen3:14b; rm -rf /', 'a b', '../x', 'qwen3:', ':8b', 'a:b:c', 'hf.co/a', 'hf.co/a/b/c', 'evil.com/a/b', 'evil.com/a', 'https://huggingface.co/a/b', 'a/b/c', '-x', 'x'.repeat(250), 'gpt-oss:120b-cloud', 'qwen3:cloud', 'C:\\modele', 'a//b', '$(calc)', 'qwen3:8b&&dir'];
+  check(good.every(isValidOllamaModelName), `noms valides acceptés (${good.length})`);
+  const badAccepted = bad.filter((n) => isValidOllamaModelName(n));
+  check(badAccepted.length === 0, `noms invalides refusés (${bad.length})${badAccepted.length ? ` — acceptés à tort : ${JSON.stringify(badAccepted)}` : ''}`);
+  const p1 = parseOllamaModelName('QWEN3:8B');
+  const p2 = parseOllamaModelName('hf.co/Bartowski/Llama-3.2-1B-GGUF:Q4_K_M');
+  check(p1.ok && p1.name === 'qwen3:8b' && p2.ok && p2.name === 'hf.co/Bartowski/Llama-3.2-1B-GGUF:Q4_K_M' && p2.kind === 'hf', 'nom normalisé (minuscules pour Ollama, casse gardée pour hf.co)');
+  check(sameModel('qwen3', 'qwen3:latest') && sameModel('library/qwen3:8b', 'qwen3:8b') && !sameModel('qwen3:8b', 'qwen3:14b'), 'comparaison de noms (« :latest » implicite)');
+
+  // --- Données du catalogue ---
+  const names = OLLAMA_CATALOG.map((m) => m.name);
+  const groups = new Set(OLLAMA_CATALOG.map((m) => m.group));
+  check(OLLAMA_CATALOG.length >= 15 && OLLAMA_CATALOG.length <= 20 && new Set(names).size === names.length, `catalogue : ${OLLAMA_CATALOG.length} modèles, sans doublon`);
+  check(names.every(isValidOllamaModelName) && !names.some((n) => /cloud/.test(n)), 'catalogue : tous les noms sont valides (aucun modèle « cloud »)');
+  check(OLLAMA_CATALOG_GROUPS.every((g) => groups.has(g.id)) && OLLAMA_CATALOG.every((m) => OLLAMA_CATALOG_GROUPS.some((g) => g.id === m.group)), 'catalogue : 5 groupes (discussion, code, vision, petits, raisonnement), tous remplis');
+  check(OLLAMA_CATALOG.every((m) => m.sizeGb > 0 && m.vramGb >= m.sizeGb && m.contextK > 0 && m.description.length > 20 && m.license.length > 0), 'catalogue : taille, VRAM, contexte, description et licence renseignés');
+  check(OLLAMA_CATALOG.filter((m) => m.group === 'vision').every((m) => m.vision), 'catalogue : les modèles du groupe Vision lisent bien les images');
+
+  // --- « Tient dans ma carte graphique ? » ---
+  const nv = (vramGb: number, ramGb = 32) => ({ gpu: { name: 'NVIDIA test', vramGb }, chip: null, ramGb });
+  const mac16 = { gpu: null, chip: { name: 'Apple M2', memoryGb: 16 }, ramGb: 16 };
+  check(fitFor(6.5, nv(12)).level === 'fits' && fitFor(10, nv(12)).level === 'fits', 'badge : tient en VRAM (carte 12 Go)');
+  check(fitFor(15, nv(12)).level === 'tight' && fitFor(15, nv(12)).label.includes('plus lent'), 'badge : juste, débordera sur le processeur (15 Go sur 12 Go)');
+  check(fitFor(22, nv(12)).level === 'toobig' && fitFor(15, nv(8, 16)).level === 'toobig', 'badge : trop gros pour ce PC (22 Go sur 12 Go ; 15 Go sur 8 Go + 16 Go de RAM)');
+  check(fitFor(6.5, mac16).level === 'fits' && fitFor(11, mac16).level === 'tight' && fitFor(15, mac16).level === 'toobig', 'badge : Mac, part de la mémoire unifiée (16 Go)');
+  check(fitFor(3.5, { gpu: null, chip: null, ramGb: 16 }).level === 'cpu' && fitFor(14, { gpu: null, chip: null, ramGb: 16 }).level === 'toobig', 'badge : sans carte NVIDIA, processeur seulement (lent) ou trop gros');
+  check(fitFor(null, nv(12)).level === 'unknown' && fitFor(0, nv(12)).level === 'unknown', 'badge : taille inconnue → « inconnu »');
+  check(estimateVramGb(5.2) === 6.4 && fmtGb(5.2) === '5,2 Go' && fmtGb(0.271) === '271 Mo' && fmtGb(19) === '19 Go', 'estimation VRAM d’après la taille, formats « 5,2 Go » / « 271 Mo »');
+
+  // --- Messages d'erreur lisibles ---
+  check(/arrêté/.test(readablePullError('fetch failed', 'qwen3:8b')) && /arrêté/.test(readablePullError('connect ECONNREFUSED 127.0.0.1:11434')), 'erreur : Ollama arrêté');
+  check(/introuvable/.test(readablePullError('pull model manifest: file does not exist', 'x:1')) && /introuvable/.test(readablePullError('Ollama a répondu 404', 'x:1')), 'erreur : modèle introuvable (404)');
+  check(/disque est plein/.test(readablePullError('write C:\\x\\blob: There is not enough space on the disk.')) && /disque est plein/.test(readablePullError('write /x: no space left on device')), 'erreur : disque plein');
+  check(readablePullError('Téléchargement annulé') === 'Téléchargement annulé', 'erreur : message déjà lisible laissé tel quel');
+
+  // --- Liens, quantifications, contrôle à distance ---
+  check(isAllowedExternalUrl('https://ollama.com/library') && isAllowedExternalUrl('https://huggingface.co/bartowski/SmolLM2-135M-Instruct-GGUF') && !isAllowedExternalUrl('https://huggingface.co.evil.net/x') && !isAllowedExternalUrl('http://huggingface.co/x'), 'liens : ollama.com/library et huggingface.co ouvrables, imitations refusées');
+  check(quantOfGguf('Llama-3.2-1B-Instruct-Q4_K_M.gguf') === 'Q4_K_M' && quantOfGguf('m-IQ3_XXS.gguf') === 'IQ3_XXS' && quantOfGguf('Q8_0/model-00001-of-00002.gguf') === 'Q8_0' && quantOfGguf('model-bf16.gguf') === 'BF16' && quantOfGguf('model.gguf') === null, 'quantification lue dans le nom du fichier GGUF');
+  check(
+    remoteRoute('ollamaModels') === 'remote' && remoteRoute('installOllamaModel') === 'remote' && remoteRoute('deleteOllamaModel') === 'remote' &&
+      (['ollamaModels', 'ollamaModelCheck', 'installOllamaModel', 'cancelOllamaModel', 'deleteOllamaModel', 'searchHfModels', 'hfRepoQuants', 'useOllamaModel'] as const).every((m) => (HUB_METHODS as readonly string[]).includes(m)),
+    'contrôle à distance : le catalogue agit sur le hub piloté (là où est Ollama)',
+  );
+
+  // --- Flux complet contre un FAUX serveur Ollama et un faux Hugging Face (rien de réel n'est touché) ---
+  const installed: { name: string; size: number; digest: string }[] = [
+    { name: 'texte:1b', size: 1.1e9, digest: 'd1' },
+    { name: 'vue:2b', size: 2.2e9, digest: 'd2' },
+    { name: 'emb:1', size: 0.3e9, digest: 'd3' },
+  ];
+  const deleted: string[] = [];
+  const pulled: string[] = [];
+  let slowAborted = false;
+  const json = (res: ServerResponse, code: number, body: unknown) => {
+    res.writeHead(code, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify(body));
+  };
+  const server = createServer((req, res) => {
+    const url = new URL(req.url ?? '/', 'http://x');
+    let body = '';
+    req.on('data', (c) => (body += c));
+    req.on('end', async () => {
+      const arg = body ? JSON.parse(body) : {};
+      if (url.pathname === '/api/version') return json(res, 200, { version: '0.0.0-test' });
+      if (url.pathname === '/api/tags') return json(res, 200, { models: installed.map((m) => ({ name: m.name, size: m.size, digest: m.digest, modified_at: '2026-01-01T00:00:00Z' })) });
+      if (url.pathname === '/api/show') {
+        const caps = arg.model === 'vue:2b' ? ['completion', 'vision'] : arg.model === 'emb:1' ? ['embedding'] : ['completion'];
+        return json(res, 200, { capabilities: caps });
+      }
+      if (url.pathname === '/api/delete') {
+        deleted.push(arg.model);
+        const i = installed.findIndex((m) => m.name === arg.model);
+        if (i < 0) return json(res, 404, { error: 'model not found' });
+        installed.splice(i, 1);
+        return json(res, 200, {});
+      }
+      if (url.pathname === '/api/pull') {
+        pulled.push(arg.name);
+        res.writeHead(200, { 'Content-Type': 'application/x-ndjson' });
+        const line = (o: unknown) => res.write(`${JSON.stringify(o)}\n`);
+        line({ status: 'pulling manifest' });
+        if (arg.name === 'inconnu:1b') {
+          line({ error: 'pull model manifest: file does not exist' });
+          return void res.end();
+        }
+        if (arg.name === 'plein:1b') {
+          line({ error: 'write C:\\blobs\\x: There is not enough space on the disk.' });
+          return void res.end();
+        }
+        if (arg.name === 'lent:1b') {
+          res.on('close', () => (slowAborted = true));
+          for (let i = 1; i <= 100 && !res.destroyed; i++) {
+            line({ status: 'pulling abc', digest: 'sha256:abc', total: 1000, completed: i * 10 });
+            await new Promise((r) => setTimeout(r, 100));
+          }
+          return void res.end();
+        }
+        for (const c of [250, 500, 1000]) {
+          line({ status: 'pulling abc', digest: 'sha256:abc', total: 1000, completed: c });
+          await new Promise((r) => setTimeout(r, 350));
+        }
+        line({ status: 'verifying sha256 digest' });
+        line({ status: 'writing manifest' });
+        line({ status: 'success' });
+        if (!installed.some((m) => m.name === arg.name)) installed.push({ name: arg.name, size: 0.5e9, digest: `d-${arg.name}` });
+        return void res.end();
+      }
+      // Faux Hugging Face
+      if (url.pathname === '/api/models') {
+        return json(res, 200, [
+          { id: 'acme/Petit-GGUF', downloads: 500, likes: 3, createdAt: '2025-01-01T00:00:00Z', private: false },
+          { id: 'acme/Ferme-GGUF', downloads: 400, likes: 1, gated: 'manual', private: false },
+          { id: 'mauvais nom', downloads: 1, likes: 0 },
+        ]);
+      }
+      if (url.pathname === '/api/models/acme/Petit-GGUF') {
+        return json(res, 200, {
+          gated: false,
+          siblings: [
+            { rfilename: 'README.md', size: 5000 },
+            { rfilename: 'Petit-Q4_K_M.gguf', size: 1, lfs: { size: 800e6 } },
+            { rfilename: 'Petit-Q8_0-00001-of-00002.gguf', lfs: { size: 600e6 } },
+            { rfilename: 'Petit-Q8_0-00002-of-00002.gguf', lfs: { size: 600e6 } },
+            { rfilename: 'mmproj-Petit-F16.gguf', lfs: { size: 100e6 } },
+            { rfilename: 'Petit.imatrix', lfs: { size: 3e6 } },
+          ],
+        });
+      }
+      if (url.pathname === '/api/models/acme/Ferme-GGUF') return json(res, 200, { gated: 'manual', siblings: [] });
+      return json(res, 404, { error: 'not found' });
+    });
+  });
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+  const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  const events: OllamaPullProgress[] = [];
+  let roles: AgentRole[] = [
+    { id: 'redacteur', name: 'Rédacteur', description: '', providerId: 'ollama' },
+    { id: 'observateur', name: 'Observateur', description: '', providerId: 'ollama' },
+    { id: 'developpeur', name: 'Développeur', description: '', providerId: 'claude' },
+  ];
+  let saved = 0;
+  const mk = (url: string, hfBase = base) => {
+    const s = new Setup({ ollamaUrl: () => url, describeClaude: async () => undefined, comfyInstalled: () => false, emit: () => undefined, refreshProviders: async () => undefined });
+    return new OllamaModels(
+      {
+        ollamaUrl: () => url,
+        pull: (name, onProgress) => s.pullModel(name, onProgress),
+        busy: () => s.busy,
+        cancel: () => s.cancel(),
+        refreshProviders: async () => undefined,
+        emit: (p) => events.push(p),
+        capabilities: async (model) => (model === 'vue:2b' ? ['completion', 'vision'] : model === 'emb:1' ? ['embedding'] : ['completion']),
+        roles: () => roles,
+        plannerRoleId: () => 'redacteur',
+        saveRoles: async (r, planner) => {
+          saved++;
+          roles = r.map((x, i) => ({ ...x, id: x.id || `agent-${i}` }));
+          return { roles, plannerRoleId: planner };
+        },
+        embedModel: () => 'emb:1',
+      },
+      hfBase,
+    );
+  };
+  try {
+    const om = mk(base);
+    const st = await om.state();
+    check(st.running && st.installed.length === 3 && st.totalBytes === 3.6e9, `faux Ollama : 3 modèles installés, ${fmtGb(st.totalBytes / 1e9)} sur le disque`);
+    check(
+      st.installed.find((m) => m.name === 'vue:2b')?.vision === true && st.installed.find((m) => m.name === 'emb:1')?.embedding === true && !!st.installed.find((m) => m.name === 'emb:1')?.usedBy.includes('Recherche par le sens'),
+      'modèles installés : vision et embeddings reconnus, usage affiché',
+    );
+
+    // Vérification d'un nom
+    const c1 = await om.check('qwen3:8b');
+    check(c1.valid && c1.sizeGb === 5.2 && c1.sizeSource === 'catalog' && !c1.installed && !c1.big, 'vérification : modèle du catalogue (taille connue)');
+    const c2 = await om.check('texte:1b');
+    check(c2.valid && c2.installed && c2.sizeSource === 'installed', 'vérification : modèle déjà installé reconnu');
+    const c3 = await om.check('inconnu/mon-modele:7b');
+    check(c3.valid && c3.fit.level === 'unknown' && c3.sizeGb === undefined, 'vérification : nom libre inconnu → taille inconnue, pas d’estimation inventée');
+    const c4 = await om.check('hf.co/acme/Petit-GGUF:Q4_K_M', 800e6);
+    check(c4.valid && c4.kind === 'hf' && c4.sizeSource === 'huggingface' && c4.fit.level !== 'unknown', 'vérification : Hugging Face avec taille annoncée → badge estimé');
+    const c5 = await om.check('hf.co/acme/Gros-GGUF:Q8_0', 25e9);
+    check(c5.big === true, 'vérification : plus de 20 Go → confirmation demandée');
+    const c6 = await om.check('qwen3:14b; rm -rf /');
+    check(!c6.valid && !!c6.error, 'vérification : nom invalide refusé avec une raison');
+
+    // Téléchargement : succès avec progression
+    await om.pull('petit:1b');
+    const prog = events.filter((e) => e.model === 'petit:1b');
+    check(pulled.includes('petit:1b') && prog.some((e) => e.state === 'running' && e.total === 1000 && (e.completed ?? 0) > 0) && prog[prog.length - 1].state === 'done', `téléchargement : progression en octets puis terminé (${prog.length} événements)`);
+    check(prog.some((e) => e.message === 'Téléchargement…') && prog.some((e) => e.message === 'Vérification du fichier…'), 'téléchargement : étapes affichées en français');
+    check((await om.state()).installed.some((m) => m.name === 'petit:1b'), 'le modèle apparaît ensuite dans la liste des installés');
+    // Erreurs lisibles
+    let e1 = '';
+    await om.pull('inconnu:1b').catch((e) => (e1 = e.message));
+    check(/introuvable/.test(e1) && events.some((e) => e.model === 'inconnu:1b' && e.state === 'error' && /introuvable/.test(e.message)), `erreur 404 : message clair (${e1.slice(0, 60)}…)`);
+    let e2 = '';
+    await om.pull('plein:1b').catch((e) => (e2 = e.message));
+    check(/disque est plein/.test(e2), 'erreur disque plein : message clair');
+    let e3 = '';
+    await mk('http://127.0.0.1:1').pull('qwen3:8b').catch((e) => (e3 = e.message));
+    check(/arrêté/.test(e3), 'erreur Ollama arrêté : message clair');
+    let e4 = '';
+    await om.pull('qwen3:14b; rm -rf /').catch((e) => (e4 = e.message));
+    check(/invalide/.test(e4) && !pulled.includes('qwen3:14b; rm -rf /'), 'nom invalide : jamais envoyé à Ollama');
+    // Un seul à la fois, annulation
+    const slow = om.pull('lent:1b');
+    await new Promise((r) => setTimeout(r, 500));
+    let second = '';
+    await om.pull('autre:1b').catch((e) => (second = e.message));
+    check(/déjà en cours/.test(second) && !pulled.includes('autre:1b') && (await om.state()).pulling?.model === 'lent:1b', 'un seul téléchargement à la fois (le second est refusé, l’état indique le premier)');
+    om.cancel();
+    let cancelled = '';
+    await slow.catch((e) => (cancelled = e.message));
+    await new Promise((r) => setTimeout(r, 300));
+    check(/annulé/.test(cancelled) && slowAborted && (await om.state()).pulling === null, 'annulation : téléchargement interrompu, état remis à zéro');
+    // Mise à jour
+    await om.pull('texte:1b', true);
+    check(events.some((e) => e.model === 'texte:1b' && e.update === true && e.state === 'done' && /à jour/.test(e.message)), 'mise à jour d’un modèle installé (même appel, message « à jour »)');
+
+    // Suppression : seulement ce qui est installé ; les agents repartent sur le modèle par défaut
+    let nd = '';
+    await om.remove('pas-installe:1b').catch((e) => (nd = e.message));
+    check(/pas installé/.test(nd) && !deleted.includes('pas-installe:1b'), 'suppression : un modèle absent de la liste est refusé (aucune requête de suppression)');
+    roles = roles.map((r) => (r.id === 'redacteur' ? { ...r, model: 'petit:1b' } : r));
+    await om.remove('petit:1b');
+    check(deleted.join() === 'petit:1b' && !(await om.state()).installed.some((m) => m.name === 'petit:1b') && roles.find((r) => r.id === 'redacteur')?.model === undefined && saved === 1, 'suppression : modèle retiré, l’agent qui l’utilisait revient au modèle par défaut');
+
+    // « Utiliser pour… »
+    const r1 = await om.use('texte:1b', { roleId: 'redacteur' });
+    check(r1.roles.find((r) => r.id === 'redacteur')?.model === 'texte:1b', 'utiliser pour : le Rédacteur prend le modèle');
+    let o1 = '';
+    await om.use('texte:1b', { roleId: 'observateur' }).catch((e) => (o1 = e.message));
+    check(/vision/.test(o1) && !roles.find((r) => r.id === 'observateur')?.model, 'utiliser pour : l’Observateur refuse un modèle sans vision (expliqué)');
+    const r2 = await om.use('vue:2b', { roleId: 'observateur' });
+    check(r2.roles.find((r) => r.id === 'observateur')?.model === 'vue:2b', 'utiliser pour : l’Observateur accepte un modèle vision');
+    let o2 = '';
+    await om.use('texte:1b', { roleId: 'developpeur' }).catch((e) => (o2 = e.message));
+    check(/n’utilise pas Ollama/.test(o2), 'utiliser pour : un agent non Ollama est refusé');
+    let o3 = '';
+    await om.use('emb:1', { newAgentName: 'X' }).catch((e) => (o3 = e.message));
+    check(/embeddings/.test(o3), 'utiliser pour : un modèle d’embeddings est refusé');
+    const r3 = await om.use('texte:1b', { newAgentName: 'Traducteur' });
+    const created = r3.roles.find((r) => r.name === 'Traducteur');
+    check(!!created && created.providerId === 'ollama' && created.model === 'texte:1b' && r3.roles.length === 4, 'utiliser pour : nouvel agent Ollama créé');
+    let o4 = '';
+    await om.use('jamais-installe:1b', { roleId: 'redacteur' }).catch((e) => (o4 = e.message));
+    check(/pas encore installé/.test(o4), 'utiliser pour : un modèle non installé est refusé');
+
+    // Hugging Face (faux serveur)
+    const hits = await om.searchHf('petit');
+    check(hits.length === 1 && hits[0].repo === 'acme/Petit-GGUF' && hits[0].downloads === 500, 'Hugging Face : recherche (dépôt restreint ou au nom invalide écartés)');
+    const quants = await om.hfQuants('acme/Petit-GGUF');
+    check(
+      quants.length === 2 && quants[0].quant === 'Q4_K_M' && quants[0].sizeBytes === 800e6 && quants[1].quant === 'Q8_0' && quants[1].sizeBytes === 1200e6 && quants[1].name === 'hf.co/acme/Petit-GGUF:Q8_0',
+      'Hugging Face : quantifications (fichiers coupés regroupés, mmproj et imatrix ignorés), nom hf.co/… prêt à installer',
+    );
+    let h1 = '';
+    await om.hfQuants('acme/Ferme-GGUF').catch((e) => (h1 = e.message));
+    check(/autorisation/.test(h1), 'Hugging Face : dépôt à accès restreint refusé');
+    let h2 = '';
+    await om.hfQuants('../etc/passwd').catch((e) => (h2 = e.message));
+    check(/invalide/.test(h2), 'Hugging Face : nom de dépôt invalide refusé avant tout appel');
+    let h3 = '';
+    await om.hfQuants('acme/Introuvable').catch((e) => (h3 = e.message));
+    check(/introuvable/.test(h3), 'Hugging Face : dépôt introuvable → message clair');
+    let h4 = '';
+    await mk(base, 'http://127.0.0.1:1').searchHf('petit').catch((e) => (h4 = e.message));
+    check(/injoignable/.test(h4), 'Hugging Face : hors ligne → message clair');
+    let h5 = '';
+    await om.searchHf('a').catch((e) => (h5 = e.message));
+    check(/2 caractères/.test(h5), 'Hugging Face : recherche trop courte refusée');
+  } finally {
+    server.close();
+  }
+
+  // --- Vrai Ollama de ce PC : lecture seule (liste, capacités). Aucun téléchargement ni suppression. ---
+  const real = await hub.ollamaModels();
+  if (real.running) {
+    check(real.installed.length > 0 && real.totalBytes > 0 && real.installed.every((m) => m.sizeBytes > 0), `vrai Ollama : ${real.installed.length} modèles, ${fmtGb(real.totalBytes / 1e9)} sur le disque${real.freeDiskBytes ? `, ${fmtGb(real.freeDiskBytes / 1e9)} libres` : ''}`);
+    check(real.hardware.ramGb > 0, `machine : ${real.hardware.chip ? real.hardware.chip.name : real.hardware.gpu ? `${real.hardware.gpu.name} ${real.hardware.gpu.vramGb} Go` : 'sans carte NVIDIA'}, ${real.hardware.ramGb} Go de RAM`);
+    const first = real.installed.find((m) => !m.embedding);
+    if (first) {
+      const ck = await hub.ollamaModelCheck(first.name);
+      check(ck.valid && ck.installed && ck.sizeGb !== undefined, `vérification d’un vrai modèle installé (${first.name}) : ${ck.fit.label}`);
+    }
+  } else console.log('  (Ollama de ce PC arrêté : contrôles en lecture seule ignorés)');
+
+  // --- Hugging Face réel (API publique, sans jeton, en lecture seule) ---
+  try {
+    const live = new OllamaModels({ ...({} as any), ollamaUrl: () => 'http://127.0.0.1:1' });
+    const hits = await live.searchHf('smollm2');
+    check(hits.length > 0 && hits.every((h) => /^[^/]+\/[^/]+$/.test(h.repo)), `Hugging Face (réel) : ${hits.length} dépôts GGUF trouvés pour « smollm2 »`);
+    const q = await live.hfQuants(hits[0].repo);
+    check(q.length > 0 && q.every((x) => x.sizeBytes > 0 && x.name.startsWith('hf.co/') && isValidOllamaModelName(x.name)), `Hugging Face (réel) : ${q.length} quantifications pour ${hits[0].repo}`);
+  } catch (err: any) {
+    console.log(`  (Hugging Face injoignable : contrôles réseau ignorés — ${err.message})`);
+  }
 }
 
 const isFinal = (r: WorkflowRun) => ['done', 'error', 'cancelled'].includes(r.status);

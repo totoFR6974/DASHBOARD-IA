@@ -51,7 +51,7 @@ import { isRealPathInside } from './path-guard';
 import { findCitedImagePaths, isCitableImage, MAX_CITED_IMAGES } from './cited-images';
 import { isVoiceModel, isVoiceVariant, VoiceModels } from './voice';
 import { Cutout, isCutoutPath, isCutoutVariant, wantsTransparent } from './cutout';
-import type { ClaudeCommand, CutoutStatus, CutoutVariant, OllamaUpdateInfo, PermissionDecision, PermissionRequest, QueuedMessage } from '../shared/types';
+import type { ClaudeCommand, CutoutStatus, CutoutVariant, HfModelHit, HfQuant, OllamaCatalogState, OllamaModelCheck, OllamaUpdateInfo, OllamaUseTarget, PermissionDecision, PermissionRequest, QueuedMessage } from '../shared/types';
 import { ClaudeLogs, priceFor } from './claude-logs';
 import { BUILTIN_TEMPLATES, isBuiltinTemplate } from './builtin-templates';
 import { checkClaudePath } from './claude-launch';
@@ -76,6 +76,7 @@ import type { SemanticHit, SemanticStatus } from '../shared/types';
 import { defaultRoles, illustratorRole, imagePathsIn, OBSERVER_ID, observerRole, roleModel, WorkflowEngine, type TaskSpec, type WorkflowHost } from './workflows';
 import type { AttachmentInfo, ModuleEnv, ModuleId, ModuleInfo } from '../shared/types';
 import { Modules } from './modules';
+import { OllamaModels } from './ollama-models';
 import { describeAttachment, FILE_MAX_BYTES, filesForModel, FILES_TEXT_BUDGET, IMAGE_FILE_RE, isRiskyFile, MAX_FILES_PER_MESSAGE, MAX_IMAGES_PER_MESSAGE, safeFileName } from './attachment-files';
 
 interface Db {
@@ -369,6 +370,8 @@ export class Hub {
   readonly cutout: Cutout;
   /** Modules complémentaires (registre unique des modèles à télécharger). */
   readonly modules: Modules;
+  /** Catalogue de modèles Ollama (installer n'importe quel modèle, gérer les modèles installés). */
+  readonly ollamaCatalog: OllamaModels;
 
   /**
    * @param dataDir  dossier des données (db.json, settings.json)
@@ -660,6 +663,22 @@ export class Hub {
       installImageModel: (id) => this.installImageModel(id),
       deleteImageModel: (id) => this.deleteImageModel(id),
     });
+    // Catalogue de modèles Ollama : même téléchargement que l'assistant (un seul à la fois), propre événement.
+    this.ollamaCatalog = new OllamaModels({
+      ollamaUrl: () => this.settings.ollamaUrl,
+      pull: (name, onProgress) => this.setup.pullModel(name, onProgress),
+      busy: () => this.setup.busy,
+      cancel: () => this.setup.cancel(),
+      refreshProviders: async () => {
+        await this.listProviders(true);
+      },
+      emit: (progress) => this.emit({ type: 'ollamaPull', progress }),
+      capabilities: (model, digest) => (this.providers.get('ollama') as OllamaProvider).capabilities(model, digest),
+      roles: () => this.settings.roles,
+      plannerRoleId: () => this.settings.plannerRoleId,
+      saveRoles: (roles, plannerRoleId) => this.workflows.saveRoles(roles, plannerRoleId),
+      embedModel: () => this.embedModel,
+    });
     // Progression des modules qui ont leur propre événement : retransmise sous la forme commune { type: 'module' }.
     this.onEvent((ev) => {
       if (ev.type === 'voice') void this.modules.refresh('voice');
@@ -770,6 +789,40 @@ export class Hub {
 
   openExternal(url: string): void {
     this.setup.openExternal(url);
+  }
+
+  // ---------- Catalogue de modèles Ollama ----------
+
+  ollamaModels(): Promise<OllamaCatalogState> {
+    return this.ollamaCatalog.state();
+  }
+
+  ollamaModelCheck(name: string, sizeBytes?: number): Promise<OllamaModelCheck> {
+    return this.ollamaCatalog.check(name, sizeBytes);
+  }
+
+  installOllamaModel(name: string, update?: boolean): Promise<void> {
+    return this.ollamaCatalog.pull(name, update === true);
+  }
+
+  cancelOllamaModel(): void {
+    this.ollamaCatalog.cancel();
+  }
+
+  deleteOllamaModel(name: string): Promise<void> {
+    return this.ollamaCatalog.remove(name);
+  }
+
+  searchHfModels(query: string): Promise<HfModelHit[]> {
+    return this.ollamaCatalog.searchHf(query);
+  }
+
+  hfRepoQuants(repo: string): Promise<HfQuant[]> {
+    return this.ollamaCatalog.hfQuants(repo);
+  }
+
+  useOllamaModel(name: string, target: OllamaUseTarget): Promise<{ roles: AgentRole[]; plannerRoleId: string }> {
+    return this.ollamaCatalog.use(name, target);
   }
 
   setOnboardingDone(done: boolean): void {
