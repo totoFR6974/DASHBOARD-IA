@@ -573,6 +573,13 @@ function start(): void {
         const res = await dialog.showOpenDialog(win!, { title: 'Emplacement des bases de connaissances', properties: ['openDirectory', 'createDirectory'] });
         return res.canceled ? null : (res.filePaths[0] ?? null);
       }
+      case 'pickLinkedVault': {
+        // Test visuel (--smoke) : dossier fourni par le test (pas de boîte de dialogue native).
+        if (smoke && process.env.HUB_SMOKE_PICK) return process.env.HUB_SMOKE_PICK;
+        // Coffre existant : on choisit un dossier à brancher tel quel (rien n'est copié ni déplacé, pas de création de dossier).
+        const res = await dialog.showOpenDialog(win!, { title: 'Choisir le dossier de notes ou le coffre Obsidian à ajouter', properties: ['openDirectory'] });
+        return res.canceled ? null : (res.filePaths[0] ?? null);
+      }
       case 'getUpdateState':
         return updater!.getState();
       case 'checkForUpdates':

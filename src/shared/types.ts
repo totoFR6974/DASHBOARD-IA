@@ -547,6 +547,11 @@ export interface HubSettings {
    */
   knowledgeBaseMap: Record<string, string>;
   /**
+   * Coffres liés (dossiers de notes existants ailleurs sur le PC). Propres à cet appareil, jamais synchronisés ni
+   * copiés : voir linked-vaults.ts.
+   */
+  linkedVaults?: LinkedVault[];
+  /**
    * Emplacement des bases de connaissances (chemin absolu, ex. un dossier Google Drive) ; vide = <données>/vaults.
    * Modifié uniquement par moveKnowledgeBases (déplacement vérifié), jamais par le formulaire des réglages.
    */
@@ -721,6 +726,44 @@ export interface KnowledgeBaseInfo {
   noteCount: number;
   /** Base Hub (non supprimable). */
   preset: boolean;
+  /** Coffre lié : dossier de notes / coffre Obsidian existant ailleurs, resté à sa place (voir LinkedVault). */
+  linked?: boolean;
+  /** Coffre lié en lecture seule (défaut) : le hub n'y écrit rien. */
+  readOnly?: boolean;
+  /** Coffre lié introuvable : l'interface propose « Localiser » et « Retirer ». */
+  missing?: boolean;
+  /** Coffre lié : contient un dossier .obsidian (coffre Obsidian). */
+  obsidian?: boolean;
+}
+
+/**
+ * Coffre lié (« Ajouter un coffre existant ») : enregistré dans les réglages du hub, propre à cet appareil (le chemin
+ * diffère d'un appareil à l'autre : il n'est jamais synchronisé). Le dossier n'est ni copié ni déplacé, et le hub n'y
+ * écrit rien (ni .hub-base.json, ni note d'accueil) tant que `readOnly` est vrai.
+ */
+export interface LinkedVault {
+  /** Identifiant stable (jamais le chemin) : sert d'id de base, de nom de fichier d'index et de lien des discussions. */
+  id: string;
+  /** Nom affiché (modifiable). */
+  name: string;
+  /** Chemin absolu du dossier. */
+  path: string;
+  /** Lecture seule (défaut : oui). Faux = comportement normal des bases (notes de discussion, création de notes). */
+  readOnly: boolean;
+  addedAt: number;
+}
+
+/** Résultat de l'inspection d'un dossier avant de le lier comme coffre. */
+export interface LinkedVaultCheck {
+  path: string;
+  /** Nom proposé (nom du dossier, rendu unique). */
+  suggestedName: string;
+  /** Le dossier contient .obsidian/ : c'est un coffre Obsidian. */
+  obsidian: boolean;
+  /** Nombre de notes .md que le hub indexerait. */
+  noteCount: number;
+  /** Raison du refus ; absent = le dossier peut être ajouté. */
+  problem?: string;
 }
 
 /** Résultat de l'enregistrement des bases du hub dans Obsidian. */
@@ -832,6 +875,12 @@ export interface KnowledgeInfo {
   noteCount: number;
   /** Obsidian semble installé (le bouton « Ouvrir dans Obsidian » marchera). */
   obsidianInstalled: boolean;
+  /** Coffre lié (dossier existant ailleurs sur le PC, jamais copié). */
+  linked?: boolean;
+  /** Coffre lié en lecture seule : aucune écriture par le hub. */
+  readOnly?: boolean;
+  /** Coffre lié dont le dossier est introuvable (disque débranché, dossier déplacé). */
+  missing?: boolean;
 }
 
 // ---------- Recherche par le sens (embeddings Ollama) ----------
@@ -1217,6 +1266,21 @@ export interface HubApi {
   listKnowledgeBases(): Promise<KnowledgeBaseInfo[]>;
   /** Lie une discussion à une base (sa note y est déplacée). */
   setConversationKnowledgeBase(conversationId: string, baseId: string): Promise<Conversation>;
+  // Coffres liés (« Ajouter un coffre existant ») : le dossier reste à sa place, rien n'y est écrit (lecture seule par défaut).
+  /** Boîte de dialogue système : choix du dossier du coffre. */
+  pickLinkedVault(): Promise<string | null>;
+  /** Vérifie un dossier avant de le lier (nom proposé, coffre Obsidian ?, refus éventuel). Ne modifie rien. */
+  checkLinkedVault(path: string): Promise<LinkedVaultCheck>;
+  /** Lie le dossier comme coffre (lecture seule). Refuse proprement les dossiers interdits. */
+  addLinkedVault(path: string, name?: string): Promise<KnowledgeBaseInfo>;
+  /** Oublie le coffre (réglages et index) ; ses fichiers ne sont jamais touchés. */
+  removeLinkedVault(id: string): Promise<void>;
+  /** Coffre introuvable (disque débranché, dossier déplacé) : indique son nouvel emplacement. */
+  relocateLinkedVault(id: string, path: string): Promise<KnowledgeBaseInfo>;
+  /** Autorise (ou non) le hub à écrire dans le coffre. */
+  setLinkedVaultWritable(id: string, writable: boolean): Promise<KnowledgeBaseInfo>;
+  /** Renomme le coffre (nom affiché). */
+  renameLinkedVault(id: string, name: string): Promise<KnowledgeBaseInfo>;
   /** Enregistre les bases du hub comme coffres dans Obsidian (si Obsidian est fermé). */
   registerObsidianVaults(): Promise<ObsidianRegisterResult>;
   /** Installe Obsidian avec winget (progression : événements 'setup', task 'obsidian'). */
@@ -1523,6 +1587,13 @@ export const HUB_METHODS = [
   'diagnoseImageTools',
   'listKnowledgeBases',
   'setConversationKnowledgeBase',
+  'pickLinkedVault',
+  'checkLinkedVault',
+  'addLinkedVault',
+  'removeLinkedVault',
+  'relocateLinkedVault',
+  'setLinkedVaultWritable',
+  'renameLinkedVault',
   'registerObsidianVaults',
   'installObsidian',
   'knowledgeLocation',

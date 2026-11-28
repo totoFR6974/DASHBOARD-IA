@@ -111,7 +111,7 @@ export class KnowledgeLocation {
     const v = this.host.vaults;
     const out: RelocSource[] = [];
     if (existsSync(this.host.hubDir())) out.push({ id: 'hub', dir: resolve(this.host.hubDir()), hub: true });
-    for (const b of v.list()) if (!b.preset && existsSync(b.dir)) out.push({ id: b.id, dir: b.dir, hub: false });
+    for (const b of v.list()) if (!b.preset && !b.linked && existsSync(b.dir)) out.push({ id: b.id, dir: b.dir, hub: false });
     return out;
   }
 
@@ -225,7 +225,7 @@ export class KnowledgeLocation {
   conflicts(force = false): SyncConflictInfo[] {
     if (!force && this.conflictCache && Date.now() - this.conflictCache.at < 5000) return this.conflictCache.list;
     const out: SyncConflictInfo[] = [];
-    const bases = this.host.vaults.list();
+    const bases = this.host.vaults.list().filter((b) => !b.linked); // un coffre lié n'est jamais rangé ni nettoyé par le hub
     const byId = new Map<string, { id: string; name: string; dir: string }[]>();
     for (const b of bases) {
       for (const c of scanConflicts(b.dir)) {

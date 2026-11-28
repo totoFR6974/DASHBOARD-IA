@@ -8,7 +8,7 @@
 // appareil, un dossier de travail pas encore lié retrouve sa base par son nom de dossier (Projet ↔ Projet).
 import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
-import type { Conversation, KnowledgeBaseInfo, WorkflowRun } from '../shared/types';
+import type { Conversation, KnowledgeBaseInfo, LinkedVault, WorkflowRun } from '../shared/types';
 import { Knowledge, safeFileName } from './knowledge';
 import { writeFileAtomic } from './atomic-write';
 import { chooseBaseForFolder, folderKey, lastSegment, newMarker, readMarker, writeMarker } from './vault-sync';
@@ -54,6 +54,12 @@ export interface VaultsHost {
   isDefaultRoot?: () => boolean;
   /** false : l'emplacement choisi (dossier synchronisé) est absent → rien n'est créé ni écrit ailleurs. */
   canWrite?: () => boolean;
+  /**
+   * Coffres liés (dossiers existants ailleurs sur le PC) : enregistrés dans les réglages de cet appareil seulement
+   * (jamais dans l'emplacement synchronisé), jamais copiés, lecture seule par défaut.
+   */
+  linked?: () => LinkedVault[];
+  setLinked?: (list: LinkedVault[]) => void;
 }
 
 export class Vaults {
@@ -132,9 +138,67 @@ export class Vaults {
     return written;
   }
 
+  // ---------- Coffres liés ----------
+
+  linkedVaults(): LinkedVault[] {
+    return this.host.linked?.() ?? [];
+  }
+
+  linkedById(id?: string | null): LinkedVault | undefined {
+    return id ? this.linkedVaults().find((v) => v.id === id) : undefined;
+  }
+
+  isLinked(id?: string | null): boolean {
+    return !!this.linkedById(id);
+  }
+
+  private saveLinked(list: LinkedVault[]): void {
+    if (!this.host.setLinked) throw new Error('Coffres liés indisponibles');
+    this.host.setLinked(list);
+  }
+
+  /** Enregistre un coffre lié (réglages seulement : rien n'est écrit dans son dossier). */
+  addLinked(v: LinkedVault): void {
+    this.saveLinked([...this.linkedVaults(), v]);
+    this.host.onNotesChanged();
+  }
+
+  /** Modifie un coffre lié (nom, chemin, lecture seule). Le Knowledge en cache relit les réglages à chaque accès. */
+  updateLinked(id: string, patch: Partial<Omit<LinkedVault, 'id'>>): LinkedVault {
+    const list = this.linkedVaults();
+    const i = list.findIndex((v) => v.id === id);
+    if (i < 0) throw new Error('Coffre lié introuvable');
+    const next = { ...list[i], ...patch };
+    this.saveLinked(list.map((v, j) => (j === i ? next : v)));
+    this.host.onNotesChanged();
+    return next;
+  }
+
+  /** Oublie un coffre lié : réglages seulement, ses fichiers ne sont jamais touchés. */
+  removeLinked(id: string): void {
+    this.saveLinked(this.linkedVaults().filter((v) => v.id !== id));
+    this.bases.delete(id);
+    this.host.onNotesChanged();
+  }
+
+  private linkedKnowledge(id: string): Knowledge {
+    let k = this.bases.get(id);
+    if (!k) {
+      k = new Knowledge(
+        () => this.linkedById(id)?.path ?? '',
+        () => this.host.onNotesChanged(),
+        () => true,
+        { linked: true, readOnly: () => this.linkedById(id)?.readOnly !== false },
+      );
+      this.bases.set(id, k);
+    }
+    return k;
+  }
+
   /** Base par id (repli sur la base Hub si l'id est inconnu). */
   get(id?: string | null): Knowledge {
     if (!id || id === HUB_BASE_ID) return this.hub;
+    if (this.isLinked(id)) return this.linkedKnowledge(id);
     if (!/^[\w .\-()À-ÿ]+$/.test(id) || id.includes('..')) return this.hub;
     if (!existsSync(this.dirOf(id))) return this.hub;
     let k = this.bases.get(id);
@@ -147,6 +211,7 @@ export class Vaults {
   }
 
   exists(id: string): boolean {
+    if (this.isLinked(id)) return true; // même introuvable : le lien est gardé (« Localiser » ou « Retirer »)
     return id === HUB_BASE_ID || (this.get(id) !== this.hub && existsSync(this.dirOf(id)));
   }
 
@@ -220,11 +285,29 @@ export class Vaults {
     for (const id of dirs.sort((a, b) => a.localeCompare(b, 'fr'))) {
       out.push({ id, name: id, dir: this.dirOf(id), folderPath: folderOf(id), noteCount: this.get(id).listNotes().length, preset: false });
     }
+    for (const v of this.linkedVaults()) {
+      const kb = this.get(v.id);
+      const missing = kb.missing;
+      out.push({
+        id: v.id,
+        name: v.name,
+        dir: resolve(v.path),
+        noteCount: missing ? 0 : kb.listNotes().length,
+        preset: false,
+        linked: true,
+        readOnly: v.readOnly !== false,
+        missing,
+        obsidian: !missing && existsSync(join(v.path, '.obsidian')),
+      });
+    }
     return out;
   }
 
+  /** Dossiers des bases du hub (sans les coffres liés : ils ne sont ni inscrits dans Obsidian ni déplaçables). */
   allDirs(): string[] {
-    return this.list().map((b) => b.dir);
+    return this.list()
+      .filter((b) => !b.linked)
+      .map((b) => b.dir);
   }
 
   // ---------- Note par discussion ----------
@@ -259,8 +342,19 @@ export class Vaults {
 
   /** Écrit (ou renomme puis réécrit) la note d'une discussion. Renvoie son chemin relatif à la base. */
   writeConversationNote(conv: Conversation, runs: WorkflowRun[] = []): string {
-    const { id: baseId, kb } = this.forConversation(conv);
-    if (conv.knowledgeBaseId !== baseId) conv.knowledgeBaseId = baseId;
+    const chosen = this.forConversation(conv);
+    // Discussion liée à un coffre lié en lecture seule (ou introuvable) : le lien est gardé (Claude et Ollama le consultent),
+    // mais la note de discussion va dans la base du dossier de travail (ou la base Hub) : rien n'est écrit dans le coffre.
+    let baseId = chosen.id;
+    let kb = chosen.kb;
+    if (kb.linked) {
+      if (conv.knowledgeBaseId !== baseId) conv.knowledgeBaseId = baseId;
+      if (kb.readOnly || kb.missing) {
+        const alt = this.baseIdForFolder(conv.cwd);
+        baseId = this.isLinked(alt) ? HUB_BASE_ID : alt;
+        kb = this.get(baseId);
+      }
+    } else if (conv.knowledgeBaseId !== baseId) conv.knowledgeBaseId = baseId;
     const day = new Date(conv.createdAt);
     const p = (n: number) => String(n).padStart(2, '0');
     const wanted = `${DISCUSSIONS}/${day.getFullYear()}-${p(day.getMonth() + 1)}-${p(day.getDate())} ${safeFileName(conv.title, 70)}.md`;

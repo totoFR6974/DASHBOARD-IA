@@ -16,6 +16,7 @@ import type {
   KnowledgeNote,
   KnowledgeSearchHit,
   KnowledgeBaseInfo,
+  LinkedVaultCheck,
   ObsidianRegisterResult,
   NewWorkflowInput,
   WorkflowTemplate,
@@ -59,6 +60,7 @@ import { checkClaudePath } from './claude-launch';
 import { Setup } from './setup';
 import { Knowledge } from './knowledge';
 import { HUB_BASE_ID, Vaults } from './vaults';
+import { checkLinkedFolder, cleanLinkedName, newLinkedId, type LinkedVaultContext } from './linked-vaults';
 import { KnowledgeLocation } from './vault-location';
 import type { KnowledgeLocationInfo, KnowledgeMovePlan, KnowledgeMoveResult, SyncConflictInfo } from '../shared/types';
 import { spawn } from 'node:child_process';
@@ -442,6 +444,10 @@ export class Hub {
     if (!s.workspaceDir || samePath(s.workspaceDir, join(baseDir, 'workspace'))) s.workspaceDir = 'workspace';
     if (!s.vaultDir) s.vaultDir = 'vault';
     if (!s.knowledgeBaseMap || typeof s.knowledgeBaseMap !== 'object') s.knowledgeBaseMap = {};
+    // Coffres liés : réglages modifiés à la main → entrées invalides ignorées (lecture seule par défaut).
+    s.linkedVaults = (Array.isArray(s.linkedVaults) ? s.linkedVaults : [])
+      .filter((v) => v && typeof v.id === 'string' && /^lv-[a-z0-9]+$/.test(v.id) && typeof v.path === 'string' && v.path && typeof v.name === 'string')
+      .map((v) => ({ id: v.id, name: v.name, path: v.path, readOnly: v.readOnly !== false, addedAt: Number(v.addedAt) || 0 }));
     s.conversationNotes ??= true;
     // Agent Illustrateur (images locales) ajouté une seule fois aux agents existants.
     const flags = s as HubSettings & { illustratorAdded?: boolean; observerAdded?: boolean };
@@ -482,6 +488,11 @@ export class Hub {
         providerLabel: (id, model) => this.providerLabel(id, model),
         notesEnabled: () => this.settings.conversationNotes !== false,
         onNotesChanged: () => this.emit({ type: 'knowledgeChanged' }),
+        linked: () => this.settings.linkedVaults ?? [],
+        setLinked: (list) => {
+          this.settings.linkedVaults = list;
+          this.settingsFile.flush();
+        },
       },
       this.knowledge,
     );
@@ -2814,9 +2825,12 @@ export class Hub {
     if (conv.useKnowledge && !isImage && !slash) {
       const { id: baseId, kb } = this.vaults.forConversation(conv);
       if (info.usesWorkspace) {
-        addDirs = [...(addDirs ?? []), kb.dir];
-        runPrompt = `${kb.promptHint()}\n\n${runPrompt}`;
-        if (freshPrompt !== undefined) freshPrompt = `${kb.promptHint()}\n\n${freshPrompt}`;
+        // Coffre lié introuvable (disque débranché…) : pas de --add-dir sur un dossier absent, pas d'indication à l'IA.
+        if (!kb.missing) {
+          addDirs = [...(addDirs ?? []), kb.dir];
+          runPrompt = `${kb.promptHint()}\n\n${runPrompt}`;
+          if (freshPrompt !== undefined) freshPrompt = `${kb.promptHint()}\n\n${freshPrompt}`;
+        }
       } else if (this.settings.semanticContext) {
         // Option « par le sens » : passages trouvés par embeddings (repli sur les mots-clés si l'index n'est pas prêt).
         const exclude = conv.knowledgeNoteBase === baseId ? conv.knowledgeNote : undefined;
@@ -3128,6 +3142,97 @@ export class Hub {
     this.db.save();
     this.emit({ type: 'conversation', conversation: conv });
     return conv;
+  }
+
+  // ---------- Coffres liés (« Ajouter un coffre existant ») ----------
+
+  private linkedContext(): LinkedVaultContext {
+    const bases = this.vaults.list().filter((b) => !b.linked);
+    return {
+      dataDir: this.dataDir,
+      hubDirs: [this.vaultDir, this.knowledgeRootDir, ...bases.map((b) => b.dir)],
+      home: homedir(),
+      linked: this.vaults.linkedVaults(),
+      takenNames: ['Hub', ...bases.map((b) => b.name)],
+    };
+  }
+
+  private linkedInfo(id: string): KnowledgeBaseInfo {
+    const info = this.vaults.list().find((b) => b.id === id && b.linked);
+    if (!info) throw new Error('Coffre lié introuvable');
+    return info;
+  }
+
+  checkLinkedVault(path: string): LinkedVaultCheck {
+    return checkLinkedFolder(String(path ?? ''), this.linkedContext());
+  }
+
+  /** Lie un dossier existant comme base (lecture seule). Rien n'est écrit dans le dossier : réglages du hub seulement. */
+  addLinkedVault(path: string, name?: string): KnowledgeBaseInfo {
+    const ctx = this.linkedContext();
+    const check = checkLinkedFolder(String(path ?? ''), ctx);
+    if (check.problem) throw new Error(check.problem);
+    let finalName = check.suggestedName;
+    if (typeof name === 'string' && name.trim()) {
+      finalName = cleanLinkedName(name);
+      if ([...ctx.takenNames, ...ctx.linked.map((v) => v.name)].some((n) => n.trim().toLowerCase() === finalName.toLowerCase())) {
+        throw new Error(`Une base s’appelle déjà « ${finalName} » : choisis un autre nom.`);
+      }
+    }
+    const id = newLinkedId();
+    this.vaults.addLinked({ id, name: finalName, path: check.path, readOnly: true, addedAt: Date.now() });
+    return this.linkedInfo(id);
+  }
+
+  /** Le hub oublie le coffre (réglages + index par le sens). Ses fichiers ne sont JAMAIS touchés. */
+  removeLinkedVault(id: string): void {
+    if (!this.vaults.isLinked(id)) throw new Error('Coffre lié introuvable');
+    // Les discussions liées retombent sur la base de leur dossier de travail (ou la base Hub).
+    for (const conv of this.db.data.conversations) {
+      let changed = false;
+      if (conv.knowledgeBaseId === id) {
+        conv.knowledgeBaseId = undefined;
+        changed = true;
+      }
+      if (conv.knowledgeNoteBase === id) {
+        conv.knowledgeNote = undefined;
+        conv.knowledgeNoteBase = undefined;
+        changed = true;
+      }
+      if (changed) this.emit({ type: 'conversation', conversation: conv });
+    }
+    for (const run of this.db.data.workflows) if (run.knowledgeBaseId === id) run.knowledgeBaseId = undefined;
+    const map = this.settings.knowledgeBaseMap;
+    if (Object.values(map).includes(id)) this.settings.knowledgeBaseMap = Object.fromEntries(Object.entries(map).filter(([, v]) => v !== id));
+    this.semantic.clear(id);
+    this.vaults.removeLinked(id);
+    this.db.save();
+  }
+
+  /** Coffre introuvable : nouvel emplacement du même coffre (mêmes id, nom et liens des discussions). */
+  relocateLinkedVault(id: string, path: string): KnowledgeBaseInfo {
+    if (!this.vaults.isLinked(id)) throw new Error('Coffre lié introuvable');
+    const check = checkLinkedFolder(String(path ?? ''), this.linkedContext(), id);
+    if (check.problem) throw new Error(check.problem);
+    this.vaults.updateLinked(id, { path: check.path });
+    return this.linkedInfo(id);
+  }
+
+  /** Autorise (ou non) le hub à écrire dans le coffre. La confirmation se fait dans l'interface. */
+  setLinkedVaultWritable(id: string, writable: boolean): KnowledgeBaseInfo {
+    if (!this.vaults.isLinked(id)) throw new Error('Coffre lié introuvable');
+    this.vaults.updateLinked(id, { readOnly: writable !== true });
+    return this.linkedInfo(id);
+  }
+
+  renameLinkedVault(id: string, name: string): KnowledgeBaseInfo {
+    if (!this.vaults.isLinked(id)) throw new Error('Coffre lié introuvable');
+    const ctx = this.linkedContext();
+    const finalName = cleanLinkedName(name);
+    const taken = [...ctx.takenNames, ...ctx.linked.filter((v) => v.id !== id).map((v) => v.name)];
+    if (taken.some((n) => n.trim().toLowerCase() === finalName.toLowerCase())) throw new Error(`Une base s’appelle déjà « ${finalName} » : choisis un autre nom.`);
+    this.vaults.updateLinked(id, { name: finalName });
+    return this.linkedInfo(id);
   }
 
   // ---------- Obsidian ----------
