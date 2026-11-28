@@ -362,6 +362,12 @@ export type ClaudePermission = 'default' | 'acceptEdits' | 'bypassPermissions';
 /** Niveau d'effort de Claude (--effort). 'default' = laisser Claude choisir. */
 export type ClaudeEffort = 'default' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
 export const CLAUDE_EFFORTS: ClaudeEffort[] = ['default', 'low', 'medium', 'high', 'xhigh', 'max'];
+/** Sous-agents de Claude (outil Agent) : modèle imposé, indépendant de celui de la discussion. */
+export type ClaudeSubagentModel = 'opus' | 'sonnet' | 'haiku';
+export const CLAUDE_SUBAGENT_MODELS: ClaudeSubagentModel[] = ['opus', 'sonnet', 'haiku'];
+/** Sous-agents : niveaux d'effort proposés (« max » écarté : très gourmand, multiplié par le nombre d'agents). */
+export type ClaudeSubagentEffort = 'low' | 'medium' | 'high' | 'xhigh';
+export const CLAUDE_SUBAGENT_EFFORTS: ClaudeSubagentEffort[] = ['low', 'medium', 'high', 'xhigh'];
 
 export interface ChatMessage {
   role: 'user' | 'assistant';
@@ -448,6 +454,9 @@ export interface Conversation {
   permission: ClaudePermission;
   /** Niveau d'effort de Claude dans cette discussion (absent = par défaut). */
   effort?: ClaudeEffort;
+  /** Sous-agents lancés par Claude : modèle et effort propres (absents = comme la discussion). */
+  subagentModel?: ClaudeSubagentModel;
+  subagentEffort?: ClaudeSubagentEffort;
   /** Copie indépendante d'une session Claude Code pas encore créée : le prochain envoi fera --fork-session. */
   claudeForkPending?: boolean;
   /** Session Claude Code d'origine (« Récupérer ici » depuis l'onglet Claude Code) : relie la session à cette discussion. */
@@ -943,7 +952,11 @@ export interface NewConversationInput {
   permission?: ClaudePermission;
 }
 
-export type ConversationPatch = Partial<Pick<Conversation, 'title' | 'agent' | 'participants' | 'cwd' | 'permission' | 'useKnowledge' | 'effort' | 'transparentBg' | 'pinned' | 'archived'>>;
+export type ConversationPatch = Partial<Pick<Conversation, 'title' | 'agent' | 'participants' | 'cwd' | 'permission' | 'useKnowledge' | 'effort' | 'transparentBg' | 'pinned' | 'archived'>> & {
+  /** 'inherit' = revenir au modèle / à l'effort de la discussion. */
+  subagentModel?: ClaudeSubagentModel | 'inherit';
+  subagentEffort?: ClaudeSubagentEffort | 'inherit';
+};
 
 export type HubEvent =
   | { type: 'task'; task: Task }

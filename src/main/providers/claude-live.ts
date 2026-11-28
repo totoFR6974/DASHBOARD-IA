@@ -153,7 +153,17 @@ function signature(ctx: RunContext): { user: string; derived: string } {
   return {
     user: JSON.stringify([ctx.cwd.toLowerCase(), ctx.model ?? '', ctx.permission, ctx.effort ?? '']),
     // Dossiers lus : ceux demandés + ceux des pièces jointes, une seule liste (comme --add-dir).
-    derived: JSON.stringify([ctx.systemAppend ?? '', ctx.mcpConfigPath ?? '', ctx.extraEnv?.CLAUDE_CODE_AUTO_COMPACT_WINDOW ?? '', sorted(ctx.allowedTools), sorted([...new Set([...(ctx.addDirs ?? []), ...(ctx.images ?? []).map(dirOf), ...(ctx.files ?? []).map(dirOf)])])]),
+    derived: JSON.stringify([
+      ctx.systemAppend ?? '',
+      ctx.mcpConfigPath ?? '',
+      ctx.extraEnv?.CLAUDE_CODE_AUTO_COMPACT_WINDOW ?? '',
+      sorted(ctx.allowedTools),
+      sorted([...new Set([...(ctx.addDirs ?? []), ...(ctx.images ?? []).map(dirOf), ...(ctx.files ?? []).map(dirOf)])]),
+      // Sous-agents (modèle / effort) : ajoutés seulement s'ils sont réglés, pour ne pas rouvrir les sessions existantes.
+      ...(ctx.extraEnv?.CLAUDE_CODE_SUBAGENT_MODEL || ctx.extraEnv?.CLAUDE_CODE_SUBAGENT_EFFORT
+        ? [`sub:${ctx.extraEnv.CLAUDE_CODE_SUBAGENT_MODEL ?? ''}:${ctx.extraEnv.CLAUDE_CODE_SUBAGENT_EFFORT ?? ''}`]
+        : []),
+    ]),
   };
 }
 const dirOf = (p: string) => p.replace(/[\\/][^\\/]*$/, '');

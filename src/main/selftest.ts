@@ -843,6 +843,15 @@ async function testClaudeLogs(): Promise<void> {
       claudeEnv({ claudeCompactWindow: 0 }, false) === undefined && compactWindowSetting('123') === 300000,
     'résumé automatique de Claude : 300 000 par défaut, réglable (200k/300k/400k), 0 = réglage de Claude',
   );
+  // Sous-agents : modèle imposé + effort par défaut, rien si non réglé, valeurs inconnues ignorées.
+  const envSub = claudeEnv({}, false, { model: 'sonnet', effort: 'medium' });
+  const envBad = claudeEnv({}, false, { model: 'gpt' as any, effort: 'max' as any });
+  check(
+    envSub?.CLAUDE_CODE_SUBAGENT_MODEL === 'sonnet' && envSub?.CLAUDE_CODE_SUBAGENT_MODEL_FORCE === '1' && envSub?.CLAUDE_CODE_SUBAGENT_EFFORT === 'medium' &&
+      !('CLAUDE_CODE_SUBAGENT_MODEL' in (envDef ?? {})) && !('CLAUDE_CODE_SUBAGENT_EFFORT' in (envDef ?? {})) &&
+      !envBad?.CLAUDE_CODE_SUBAGENT_MODEL && !envBad?.CLAUDE_CODE_SUBAGENT_EFFORT && !envBad?.CLAUDE_CODE_SUBAGENT_MODEL_FORCE,
+    'sous-agents de Claude : modèle imposé et effort transmis seulement s’ils sont réglés (valeurs inconnues ignorées)',
+  );
   // Modèles de workflows fournis : agents existants, dépendances vers des étapes précédentes, ids uniques.
   const roleIds = new Set(defaultRoles().map((r) => r.id));
   const badTpl = BUILTIN_TEMPLATES.filter(

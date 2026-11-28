@@ -43,7 +43,8 @@ import type {
   ClaudeSessionMessage,
   SetupStatus,
 } from '../shared/types';
-import { CLAUDE_EFFORTS } from '../shared/types';
+import { CLAUDE_EFFORTS, CLAUDE_SUBAGENT_EFFORTS, CLAUDE_SUBAGENT_MODELS } from '../shared/types';
+import type { ClaudeSubagentEffort, ClaudeSubagentModel } from '../shared/types';
 import { DEFAULT_APPEARANCE, sanitizeAppearance, type Appearance } from '../shared/appearance';
 import { COMFY_DIR_HINT, detectExistingComfy, findComfyRoot, ImageEngine } from './image-engine';
 import { caseInsensitiveFs } from './platform';
@@ -131,6 +132,9 @@ interface LaunchOptions {
   permission: ClaudePermission;
   addDirs?: string[];
   effort?: ClaudeEffort;
+  /** Claude : modèle / effort des sous-agents (absents = comme la discussion). */
+  subagentModel?: ClaudeSubagentModel;
+  subagentEffort?: ClaudeSubagentEffort;
   /** Claude : reprendre sessionId dans une nouvelle session (--fork-session). */
   forkSession?: boolean;
   /** Claude : prompt de secours si la session `sessionId` est introuvable (toute la discussion en contexte). */
@@ -203,12 +207,26 @@ export function compactWindowSetting(v: unknown): number {
   return COMPACT_WINDOWS.includes(n) ? n : DEFAULT_COMPACT_WINDOW;
 }
 
-/** Variables d'environnement passées à Claude : délai des outils MCP du hub, seuil du résumé automatique. */
-export function claudeEnv(s: Pick<HubSettings, 'claudeCompactWindow'>, mcp: boolean): Record<string, string> | undefined {
+/**
+ * Variables d'environnement passées à Claude : délai des outils MCP du hub, seuil du résumé automatique, et
+ * modèle / effort des sous-agents (outil Agent) choisis dans la discussion. Le modèle est imposé
+ * (CLAUDE_CODE_SUBAGENT_MODEL_FORCE : un modèle demandé par Claude à l'appel est ignoré) ; l'effort est celui
+ * par défaut des sous-agents (Claude ne le change que si on le lui demande).
+ */
+export function claudeEnv(
+  s: Pick<HubSettings, 'claudeCompactWindow'>,
+  mcp: boolean,
+  sub: { model?: ClaudeSubagentModel; effort?: ClaudeSubagentEffort } = {},
+): Record<string, string> | undefined {
   const env: Record<string, string> = {};
   if (mcp) env.MCP_TOOL_TIMEOUT = String(DELEGATION_TIMEOUT_MS);
   const w = s.claudeCompactWindow === undefined ? DEFAULT_COMPACT_WINDOW : compactWindowSetting(s.claudeCompactWindow);
   if (w > 0) env.CLAUDE_CODE_AUTO_COMPACT_WINDOW = String(w);
+  if (sub.model && CLAUDE_SUBAGENT_MODELS.includes(sub.model)) {
+    env.CLAUDE_CODE_SUBAGENT_MODEL = sub.model;
+    env.CLAUDE_CODE_SUBAGENT_MODEL_FORCE = '1';
+  }
+  if (sub.effort && CLAUDE_SUBAGENT_EFFORTS.includes(sub.effort)) env.CLAUDE_CODE_SUBAGENT_EFFORT = sub.effort;
   return Object.keys(env).length ? env : undefined;
 }
 
@@ -1047,6 +1065,10 @@ export class Hub {
       if (patch.effort === 'default') delete conv.effort;
       else conv.effort = patch.effort;
     }
+    if (patch.subagentModel === 'inherit') delete conv.subagentModel;
+    else if (patch.subagentModel !== undefined && CLAUDE_SUBAGENT_MODELS.includes(patch.subagentModel)) conv.subagentModel = patch.subagentModel;
+    if (patch.subagentEffort === 'inherit') delete conv.subagentEffort;
+    else if (patch.subagentEffort !== undefined && CLAUDE_SUBAGENT_EFFORTS.includes(patch.subagentEffort)) conv.subagentEffort = patch.subagentEffort;
     if (patch.cwd !== undefined && patch.cwd.trim() && patch.cwd.trim() !== conv.cwd) {
       conv.cwd = patch.cwd.trim();
       // Changer de dossier casse les sessions (Claude les range par dossier) : on repart à neuf.
@@ -1295,6 +1317,7 @@ export class Hub {
         return { mcp, allowedTools, addDirs, systemAppend };
       })
       .then(({ mcp, allowedTools, addDirs, systemAppend }) => {
+        const env = claudeEnv(this.settings, !!mcp, { model: run.subagentModel, effort: run.subagentEffort });
         const ctx: RunContext = {
           prompt: run.prompt,
           ...(run.images?.length ? { images: run.images } : {}),
@@ -1312,7 +1335,7 @@ export class Hub {
           ...(run.transparent ? { transparent: true } : {}),
           ...(allowedTools.length ? { allowedTools } : {}),
           ...(mcp ? { mcpConfigPath: mcp.configPath } : {}),
-          ...(claudeEnv(this.settings, !!mcp) ? { extraEnv: claudeEnv(this.settings, !!mcp) } : {}),
+          ...(env ? { extraEnv: env } : {}),
           ...(liveKey ? { liveKey, liveTag: task.id } : {}),
           signal: controller.signal,
           onDelta: (delta) => {
@@ -2643,6 +2666,8 @@ export class Hub {
         permission: conv.permission ?? this.settings.claudePermission,
         addDirs,
         effort: conv.effort,
+        subagentModel: conv.subagentModel,
+        subagentEffort: conv.subagentEffort,
         // Copie indépendante d'une session Claude Code : le 1er envoi crée une NOUVELLE session (--fork-session)
         // avec tout l'historique ; l'originale n'est jamais modifiée. Les envois suivants reprennent la copie.
         forkSession: info.id === 'claude' && !!sessionId && !!conv.claudeForkPending,

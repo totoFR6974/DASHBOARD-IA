@@ -492,6 +492,16 @@ tr.group td { background: transparent; color: var(--accent); }
 .effort-check { width: 14px; color: var(--accent); flex-shrink: 0; }
 .effort-text { display: flex; flex-direction: column; gap: 1px; }
 .effort-text small { font-size: 11.5px; line-height: 1.35; }
+/* Sous-agents de Claude (menu « Auto ») : modèle et effort en pastilles. */
+.effort-menu { max-height: min(78vh, 640px); overflow-y: auto; }
+.effort-menu .sub-title { margin-top: 6px; padding-top: 8px; border-top: 1px solid var(--border, rgba(255, 255, 255, 0.08)); }
+.sub-row { display: flex; flex-direction: column; gap: 4px; padding: 4px 8px; }
+.sub-label { font-size: 11.5px; }
+.sub-chips { display: flex; flex-wrap: wrap; gap: 4px; }
+.sub-chip { font: inherit; font-size: 12px; padding: 3px 9px; border-radius: 999px; border: 1px solid rgba(255, 255, 255, 0.12); background: none; color: var(--text); cursor: pointer; }
+.sub-chip:hover { background: rgba(255, 255, 255, 0.06); }
+.sub-chip.active { background: var(--accent-soft); border-color: var(--accent); }
+.sub-badge { margin-left: 4px; font-size: 10px; font-weight: 600; padding: 0 4px; border-radius: 5px; background: var(--accent-soft); color: var(--accent); }
 
 /* ---------- Bannière de mise à jour ---------- */
 .update-banner {

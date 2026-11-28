@@ -60,9 +60,11 @@ import type {
   UsageBucket,
   UsageStats,
   ClaudeEffort,
+  ClaudeSubagentEffort,
+  ClaudeSubagentModel,
   UpdateState,
 } from '../shared/types';
-import { CLAUDE_EFFORTS } from '../shared/types';
+import { CLAUDE_EFFORTS, CLAUDE_SUBAGENT_EFFORTS, CLAUDE_SUBAGENT_MODELS } from '../shared/types';
 import { currentLimitWindows } from '../shared/limits';
 
 declare global {
@@ -2235,6 +2237,30 @@ const EFFORT_INFO: Record<ClaudeEffort, { label: string; short: string; desc: st
   max: { label: 'Maximum', short: 'Max', desc: 'Effort maximal : très lent et gourmand en tokens.' },
 };
 const effortUi = { open: false };
+const SUBAGENT_MODEL_LABEL: Record<string, string> = { inherit: 'Comme la discussion', opus: 'Opus', sonnet: 'Sonnet', haiku: 'Haiku' };
+const SUBAGENT_EFFORT_LABEL: Record<string, string> = { inherit: 'Comme la discussion', low: 'Faible', medium: 'Moyen', high: 'Élevé', xhigh: 'Très élevé' };
+
+/** Résumé des réglages des sous-agents (bouton et infobulle), vide s'ils suivent la discussion. */
+function subagentSummary(conv: Conversation): string {
+  const parts = [conv.subagentModel ? SUBAGENT_MODEL_LABEL[conv.subagentModel] : '', conv.subagentEffort ? `effort ${SUBAGENT_EFFORT_LABEL[conv.subagentEffort].toLowerCase()}` : ''].filter(Boolean);
+  return parts.join(', ');
+}
+
+/** Ligne de choix des sous-agents (modèle ou effort) : pastilles, la valeur active en surbrillance. */
+function subagentChoiceRow(label: string, values: string[], labels: Record<string, string>, current: string, pick: (v: string) => void): HTMLElement {
+  return h(
+    'div',
+    { class: 'sub-row' },
+    h('span', { class: 'sub-label muted' }, label),
+    h(
+      'div',
+      { class: 'sub-chips' },
+      ...['inherit', ...values].map((v) =>
+        h('button', { type: 'button', class: `sub-chip ${v === current ? 'active' : ''}`, 'data-sub': `${label}:${v}`, onclick: () => pick(v) }, v === 'inherit' ? 'Comme la discussion' : labels[v]),
+      ),
+    ),
+  );
+}
 
 function renderEffortPicker(conv: Conversation | undefined): void {
   const hasClaude = !!conv?.participants.some((p) => p.providerId === 'claude');
@@ -2247,11 +2273,13 @@ function renderEffortPicker(conv: Conversation | undefined): void {
   const current: ClaudeEffort = conv!.effort ?? 'default';
   const btn = $<HTMLButtonElement>('effort-btn');
   // Texte seul dans la ligne d'outils (« Auto », « Élevé »…), comme le mode de Claude Desktop.
-  btn.textContent = EFFORT_INFO[current].short;
-  btn.classList.toggle('active', current !== 'default');
+  const sub = subagentSummary(conv!);
+  btn.replaceChildren(EFFORT_INFO[current].short, ...(sub ? [h('span', { class: 'sub-badge', title: `Sous-agents : ${sub}` }, '+SA')] : []));
+  btn.classList.toggle('active', current !== 'default' || !!sub);
   btn.classList.toggle('open', effortUi.open);
   btn.setAttribute('aria-expanded', String(effortUi.open));
-  btn.title = `Effort de Claude : ${EFFORT_INFO[current].label} — ${EFFORT_INFO[current].desc}`;
+  btn.title = `Effort de Claude : ${EFFORT_INFO[current].label} — ${EFFORT_INFO[current].desc}${sub ? `
+Sous-agents : ${sub}` : ''}`;
   const menu = $('effort-menu');
   menu.classList.toggle('hidden', !effortUi.open);
   if (!effortUi.open) return;
@@ -2272,6 +2300,14 @@ function renderEffortPicker(conv: Conversation | undefined): void {
         h('span', { class: 'effort-text' }, h('b', {}, EFFORT_INFO[e].label), h('small', { class: 'muted' }, EFFORT_INFO[e].desc)),
       ),
     ),
+    h('div', { class: 'ai-menu-title sub-title' }, 'Sous-agents de Claude'),
+    h('div', { class: 'ai-menu-note' }, 'Agents que Claude lance lui-même pour une sous-tâche. Un modèle plus léger économise ton quota ; la discussion garde son modèle pour piloter.'),
+    subagentChoiceRow('Modèle', CLAUDE_SUBAGENT_MODELS, SUBAGENT_MODEL_LABEL, conv!.subagentModel ?? 'inherit', (v) => {
+      void hub.updateConversation(conv!.id, { subagentModel: v as ClaudeSubagentModel | 'inherit' });
+    }),
+    subagentChoiceRow('Effort', CLAUDE_SUBAGENT_EFFORTS, SUBAGENT_EFFORT_LABEL, conv!.subagentEffort ?? 'inherit', (v) => {
+      void hub.updateConversation(conv!.id, { subagentEffort: v as ClaudeSubagentEffort | 'inherit' });
+    }),
     h('div', { class: 'ai-menu-note' }, 'S’applique aux prochains messages de cette discussion (Claude uniquement).'),
   );
 }

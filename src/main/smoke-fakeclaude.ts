@@ -852,6 +852,57 @@ export async function smokeFakeClaude(win: BrowserWindow, outDir: string, shot: 
     check('SL résumé automatique : seuil de 300 000 tokens transmis à Claude (CLAUDE_CODE_AUTO_COMPACT_WINDOW)', sent?.autoCompactWindow === '300000', { autoCompactWindow: sent?.autoCompactWindow });
   }
 
+  // ---------- SA. Sous-agents de Claude : modèle et effort propres (menu « Auto » sous le champ) ----------
+  {
+    const sa = await newConv('FC · sous-agents');
+    const [t0] = await waitDone(await send(sa.id, 'premier message sans réglage des sous-agents'));
+    const s0 = lastStart();
+    check('SA par défaut : aucune variable de sous-agent transmise (Claude garde son comportement)', t0?.status === 'done' && !s0?.subagentModel && !s0?.subagentEffort && !s0?.subagentModelForce, { model: s0?.subagentModel, effort: s0?.subagentEffort, force: s0?.subagentModelForce });
+    await select('FC · sous-agents');
+    const ui = await js(`(async () => {
+      const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+      const $ = (id) => document.getElementById(id);
+      $('effort-btn').click();
+      await sleep(300);
+      const chips = [...document.querySelectorAll('#effort-menu .sub-chip')].map((c) => c.textContent.trim());
+      document.querySelector('#effort-menu [data-sub="Modèle:sonnet"]').click();
+      await sleep(500);
+      const stillOpen = !$('effort-menu').classList.contains('hidden');
+      document.querySelector('#effort-menu [data-sub="Effort:medium"]').click();
+      await sleep(500);
+      const active = [...document.querySelectorAll('#effort-menu .sub-chip.active')].map((c) => c.dataset.sub);
+      const mainActive = [...document.querySelectorAll('#effort-menu .effort-row.active')].length;
+      const em = $('effort-menu').getBoundingClientRect();
+      const inside = em.left >= 0 && em.top >= 0 && em.right <= window.innerWidth && em.bottom <= window.innerHeight;
+      const btn = $('effort-btn');
+      const r = { chips, stillOpen, active, mainActive, inside, label: btn.textContent.trim(), title: btn.title };
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+      await sleep(250);
+      r.closed = $('effort-menu').classList.contains('hidden');
+      return r;
+    })()`);
+    check(
+      'SA menu « Auto » : section Sous-agents (modèle : comme la discussion / Opus / Sonnet / Haiku ; effort : comme la discussion → Très élevé), choix sans fermer le menu, dans la fenêtre',
+      ui.chips.length === 9 && ui.chips.filter((c: string) => c === 'Comme la discussion').length === 2 && ui.stillOpen && ui.active.includes('Modèle:sonnet') && ui.active.includes('Effort:medium') && ui.mainActive === 1 && ui.inside && ui.closed,
+      ui,
+    );
+    check('SA bouton : « Auto +SA », infobulle « Sous-agents : Sonnet, effort moyen »', /^Auto\s*\+SA$/.test(ui.label) && /Sous-agents : Sonnet, effort moyen/.test(ui.title), { label: ui.label, title: ui.title });
+    const c1 = await conv(sa.id);
+    check('SA réglages enregistrés dans la discussion (effort principal inchangé)', c1?.subagentModel === 'sonnet' && c1?.subagentEffort === 'medium' && !c1?.effort, { model: c1?.subagentModel, effort: c1?.subagentEffort, main: c1?.effort });
+    const [t1] = await waitDone(await send(sa.id, 'deuxième message avec sous-agents Sonnet'));
+    const s1 = lastStart();
+    check(
+      'SA transmis à Claude : CLAUDE_CODE_SUBAGENT_MODEL=sonnet (imposé), CLAUDE_CODE_SUBAGENT_EFFORT=medium, session reprise (même conversation)',
+      t1?.status === 'done' && s1?.subagentModel === 'sonnet' && s1?.subagentModelForce === '1' && s1?.subagentEffort === 'medium' && s1?.sessionIn === s0?.sessionOut && !s1?.args?.model,
+      { status: t1?.status, model: s1?.subagentModel, force: s1?.subagentModelForce, effort: s1?.subagentEffort, sessionIn: s1?.sessionIn, before: s0?.sessionOut, mainModel: s1?.args?.model },
+    );
+    await js(`window.hub.updateConversation(${JSON.stringify(sa.id)}, { subagentModel: 'inherit', subagentEffort: 'inherit' })`);
+    const [t2] = await waitDone(await send(sa.id, 'troisième message, retour au comportement normal'));
+    const s2 = lastStart();
+    const c2 = await conv(sa.id);
+    check('SA « Comme la discussion » : réglages retirés, plus aucune variable transmise', t2?.status === 'done' && !c2?.subagentModel && !c2?.subagentEffort && !s2?.subagentModel && !s2?.subagentEffort, { conv: [c2?.subagentModel, c2?.subagentEffort], sent: [s2?.subagentModel, s2?.subagentEffort] });
+  }
+
   // ---------- T. Barre du haut : une pastille « N IA », filtre de dossier en tête des listes ----------
   {
     // Un agent qui tourne, pour que la pastille « agents en cours » soit là aussi (cas le plus chargé), à 1280 px.

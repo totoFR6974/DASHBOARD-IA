@@ -224,6 +224,9 @@ function logStart(turn = 1) {
     prompt: prompt.slice(0, 20000),
     mcpToolTimeout: env.MCP_TOOL_TIMEOUT ?? null,
     autoCompactWindow: env.CLAUDE_CODE_AUTO_COMPACT_WINDOW ?? null,
+    subagentModel: env.CLAUDE_CODE_SUBAGENT_MODEL ?? null,
+    subagentModelForce: env.CLAUDE_CODE_SUBAGENT_MODEL_FORCE ?? null,
+    subagentEffort: env.CLAUDE_CODE_SUBAGENT_EFFORT ?? null,
     electronRunAsNode: env.ELECTRON_RUN_AS_NODE ?? null,
   });
 }
