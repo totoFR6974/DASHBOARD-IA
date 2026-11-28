@@ -5,7 +5,7 @@ import { attachSlashMenu, type SlashMenu } from './slash-menu';
 /** Autocomplétion des commandes de Claude Code (créée avec la saisie). */
 let slashMenu: SlashMenu | null = null;
 import { applyPlatformToDom, IS_MAC, modText } from './platform';
-import { attachMic, initVoice, micButton, onVoiceStatus, renderVoiceSettings } from './voice';
+import { attachMic, initVoice, micButton, onVoiceStatus, renderVoiceSettings, transcribeForHub } from './voice';
 import { renderWebMicSettings } from './web-mic-settings';
 import { renderWebAccountSettings, webLogout } from './web-account-settings';
 import { cutoutButton, initCutout, isCutout, onCutoutRequest, onCutoutStatus, renderCutoutSettings } from './cutout';
@@ -4782,6 +4782,15 @@ function onHubEvent(ev: HubEvent): void {
     }
     case 'cutoutRequest': {
       onCutoutRequest(ev.id, ev.data);
+      break;
+    }
+    case 'transcribeRequest': {
+      // Analyse de vidéo : le hub demande la transcription Whisper d'un morceau d'audio (le moteur tourne ici).
+      const id = ev.id;
+      transcribeForHub(ev.data, ev.language).then(
+        (segments) => void hub.transcribeDone(id, segments).catch(() => undefined),
+        (err) => void hub.transcribeDone(id, null, err?.message ?? String(err)).catch(() => undefined),
+      );
       break;
     }
     case 'limits': {

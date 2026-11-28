@@ -26,6 +26,7 @@ import { isAllowedExternalUrl, recommendModel } from './setup';
 import { compareSemver, fetchReleases, isPrereleaseVersion, pickLatestRelease, readableUpdateError } from './update-check';
 import { ClaudeLogs } from './claude-logs';
 import { OBSIDIAN_WINGET_ARGS, obsidianStatus, registerVaults } from './obsidian';
+import { testVideo as runVideoChecks } from './selftest-video';
 
 const dir = mkdtempSync(join(tmpdir(), 'hub-ia-test-'));
 const dataDir = join(dir, 'data');
@@ -255,6 +256,8 @@ async function main(): Promise<void> {
   // SELFTEST_ONLY=imagefix : 7za depuis app.asar.unpacked, ComfyUI déjà installé (dossier choisi / détecté).
   if (process.env.SELFTEST_ONLY === 'imagefix') return testImageFix();
   if (process.env.SELFTEST_ONLY === 'ollamanet') return testOllamaTransport();
+  // SELFTEST_ONLY=video : module Vidéo hors ligne (sous-titres, horodatages, images clés, cache, MCP ; ni réseau ni IA).
+  if (process.env.SELFTEST_ONLY === 'video') return runVideoChecks(check);
   // Migration
   console.log('Migration');
   const legacy = hub.listConversations().find((c) => c.id === 'legacy-1');
@@ -267,6 +270,7 @@ async function main(): Promise<void> {
   await testOllamaTransport();
   await testClaudeLogs();
   await testClaudeArchive();
+  await runVideoChecks(check);
   testKnowledgeBasics();
   await testSetup();
 
@@ -401,7 +405,11 @@ async function testDelegation(HAIKU: { providerId: string; model?: string }): Pr
   check(getRes.status === 405, `GET → 405 (${getRes.status})`);
   const list = await rpc('tools/list', undefined);
   const names = (list.body?.result?.tools ?? []).map((t: any) => t.name).sort();
-  check(JSON.stringify(names) === JSON.stringify(['chercher_notes', 'demander_a', 'lister_agents']), `tools/list : ${names.join(', ')}`);
+  check(JSON.stringify(names) === JSON.stringify(['analyser_video', 'chercher_notes', 'demander_a', 'lister_agents']), `tools/list : ${names.join(', ')}`);
+  const vidMissing = await rpc('tools/call', { name: 'analyser_video', arguments: {} });
+  check(vidMissing.body?.result?.isError === true && /url_ou_chemin/.test(vidMissing.body?.result?.content?.[0]?.text ?? ''), 'analyser_video sans lien → isError');
+  const vidBad = await rpc('tools/call', { name: 'analyser_video', arguments: { url_ou_chemin: 'https://exemple.org/video.mp4' } });
+  check(vidBad.body?.result?.isError === true && /YouTube/.test(vidBad.body?.result?.content?.[0]?.text ?? ''), `analyser_video : lien d'un autre site refusé (${(vidBad.body?.result?.content?.[0]?.text ?? '').slice(0, 60)})`);
   const agents = await rpc('tools/call', { name: 'lister_agents', arguments: {} });
   const agentsText: string = agents.body?.result?.content?.[0]?.text ?? '';
   check(/redacteur/.test(agentsText) && !/chatgpt|planificateur/i.test(agentsText), 'lister_agents : sans agents manuels ni planificateur');

@@ -1,6 +1,6 @@
 // Dictée vocale (interface) : micro → PCM 16 kHz → Whisper local (worker WebGPU / WASM) → texte inséré au curseur.
 // Le modèle est téléchargé une fois par le hub (Hugging Face, dépôts onnx-community) puis tout reste sur le PC.
-import { VOICE_MODELS, VOICE_VARIANTS, type HubApi, type HubSettings, type VoiceLanguage, type VoiceModelId, type VoiceStatus, type VoiceVariant } from '../shared/types';
+import { VOICE_MODELS, VOICE_VARIANTS, type HubApi, type HubSettings, type TranscribeSegment, type VoiceLanguage, type VoiceModelId, type VoiceStatus, type VoiceVariant } from '../shared/types';
 import { IS_MAC } from './platform';
 import { iconSvg } from './icons';
 import { ensureModule, refreshModules } from './module-offer';
@@ -126,6 +126,52 @@ async function ensureReady(ask: boolean, forceVariant?: VoiceVariant): Promise<{
 async function transcribe(audio: Float32Array): Promise<{ text: string; ms: number; device: string }> {
   const r = await call({ type: 'transcribe', audio, language: language() }, [audio.buffer]);
   return { text: cleanText(r.text), ms: r.ms, device: r.device };
+}
+
+// ---------- Demandes du hub (analyse de vidéos) : audio PCM → segments horodatés, sans interface ----------
+
+let hubQueue: Promise<unknown> = Promise.resolve();
+
+/** Charge un modèle DÉJÀ installé (celui que choisirait la dictée, sinon n'importe lequel) : jamais de téléchargement ni de question. */
+async function ensureInstalledModel(): Promise<void> {
+  status = await deps.hub.voiceStatus();
+  const first = await detectVariant();
+  const candidates: { model: VoiceModelId; variant: VoiceVariant }[] = [{ model: chosenModel(first), variant: first }];
+  for (const m of status.models) for (const v of m.installedVariants) candidates.push({ model: m.id, variant: v });
+  let lastError: Error | null = null;
+  for (const c of candidates) {
+    const installed = status.models.find((m) => m.id === c.model)?.installedVariants.includes(c.variant);
+    if (!installed) continue;
+    if (loaded && loaded.model === c.model && loaded.variant === c.variant) return;
+    try {
+      await call({ type: 'load', repo: VOICE_MODELS[c.model].repo, device: VOICE_VARIANTS[c.variant].device, dtype: VOICE_VARIANTS[c.variant].dtype });
+      loaded = c;
+      return;
+    } catch (err: any) {
+      lastError = err instanceof Error ? err : new Error(String(err));
+    }
+  }
+  throw lastError ?? new Error('Aucun modèle de transcription installé : installe « Dictée vocale » dans Réglages › Modules.');
+}
+
+/**
+ * Transcrit un morceau d'audio demandé par le hub (PCM 16 bits, 16 kHz, mono) : segments horodatés depuis 0.
+ * Les demandes passent l'une après l'autre (un seul moteur Whisper).
+ */
+export function transcribeForHub(pcm: Uint8Array, language: VoiceLanguage): Promise<TranscribeSegment[]> {
+  const run = async (): Promise<TranscribeSegment[]> => {
+    await ensureInstalledModel();
+    const samples = Math.floor(pcm.byteLength / 2);
+    const dv = new DataView(pcm.buffer, pcm.byteOffset, samples * 2);
+    const audio = new Float32Array(samples);
+    for (let i = 0; i < samples; i++) audio[i] = dv.getInt16(i * 2, true) / 32768;
+    const r = await call({ type: 'transcribe', audio, language, timestamps: true }, [audio.buffer]);
+    const segments: TranscribeSegment[] = Array.isArray(r.segments) ? r.segments : [];
+    return segments.map((s) => ({ ...s, text: cleanText(String(s.text ?? '')) })).filter((s) => s.text);
+  };
+  const next = hubQueue.then(run, run);
+  hubQueue = next.catch(() => undefined);
+  return next;
 }
 
 /** Retire les « hallucinations » classiques de Whisper sur le silence. */

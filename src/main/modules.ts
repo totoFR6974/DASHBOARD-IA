@@ -27,9 +27,10 @@ import { detectAppleChip } from './platform';
 import { EMBED_MODELS } from './semantic';
 import { detectGpu, recommendModel, recommendModelMac, recommendVisionModel, recommendVisionModelMac } from './setup';
 import type { VoiceModels } from './voice';
+import { FFMPEG_VERSION, YTDLP_VERSION, type VideoTools } from './video-tools';
 
 /** Ordre d'affichage (Réglages, assistant). */
-export const MODULE_IDS: ModuleId[] = ['chat', 'voice', 'vision', 'cutout', 'semantic', 'images'];
+export const MODULE_IDS: ModuleId[] = ['chat', 'voice', 'vision', 'cutout', 'semantic', 'images', 'video'];
 
 export function isModuleId(x: unknown): x is ModuleId {
   return typeof x === 'string' && (MODULE_IDS as string[]).includes(x);
@@ -70,6 +71,8 @@ export interface ModulesHost {
   voice: VoiceModels;
   cutout: Cutout;
   images: ImageEngine;
+  /** yt-dlp + ffmpeg du module Vidéo. */
+  video: VideoTools;
   /** Installe un modèle d'image (et ComfyUI s'il manque) puis le choisit par défaut (hub.installImageModel). */
   installImageModel(id: string): Promise<void>;
   deleteImageModel(id: string): Promise<void>;
@@ -221,6 +224,8 @@ export class Modules {
         return this.semanticInfo(ctx);
       case 'images':
         return this.imagesInfo(variant);
+      case 'video':
+        return this.videoInfo();
     }
   }
 
@@ -430,6 +435,35 @@ export class Modules {
     };
   }
 
+  // ---------- Vidéo (yt-dlp + ffmpeg) ----------
+
+  private videoInfo(): ModuleInfo {
+    const st = this.host.video.status();
+    const installed = !!st.ytdlp.path && !!st.ffmpeg.path;
+    const where = (l: { source: 'path' | 'hub' | null }) => (l.source === 'path' ? 'déjà sur ce PC' : l.source === 'hub' ? 'installé par le hub' : 'absent');
+    const whichOnPath = [st.ytdlp.source === 'path' ? 'yt-dlp' : '', st.ffmpeg.source === 'path' ? 'ffmpeg' : ''].filter(Boolean);
+    return {
+      id: 'video',
+      name: 'Analyse de vidéos',
+      icon: 'film',
+      description: 'yt-dlp et ffmpeg : lire une vidéo YouTube sans la donner entière à Claude.',
+      usage: '« /video <lien> [question] » (ou l’outil analyser_video pour Claude) produit une fiche Markdown légère : texte horodaté, images clés décrites, résumé ou passages demandés.',
+      state: st.installing ? 'installing' : installed ? 'installed' : st.supported ? 'absent' : 'unavailable',
+      reason: !installed && !st.supported ? 'Téléchargement non pris en charge sur ce système : installe yt-dlp et ffmpeg toi-même (le hub les trouvera dans le PATH).' : undefined,
+      note: installed ? `yt-dlp : ${where(st.ytdlp)} · ffmpeg : ${where(st.ffmpeg)}${whichOnPath.length ? ` (${whichOnPath.join(', ')} du PATH utilisé tel quel)` : ''}` : undefined,
+      recommended: false,
+      recommendedWhy: 'à installer si tu veux faire lire des vidéos YouTube par une IA ; la transcription utilise les sous-titres, ou la dictée (Whisper) à défaut, et la description des images le modèle vision',
+      downloadBytes: installed ? 0 : st.missingBytes,
+      diskBytes: installed ? st.diskBytes : st.missingDiskBytes,
+      license: `yt-dlp ${YTDLP_VERSION} : Unlicense · ffmpeg ${FFMPEG_VERSION} : LGPL / GPL (builds statiques de ffmpeg-static)`,
+      variant: `${YTDLP_VERSION}/${FFMPEG_VERSION}`,
+      variantLabel: `yt-dlp ${YTDLP_VERSION} + ffmpeg ${FFMPEG_VERSION}`,
+      canRemove: st.diskBytes > 0,
+      progress: st.installing ? st.progress : undefined,
+      error: !installed && !st.installing ? st.error : undefined,
+    };
+  }
+
   // ---------- Images locales (ComfyUI) ----------
 
   private imagesInfo(variant?: string): ModuleInfo {
@@ -554,6 +588,9 @@ export class Modules {
         case 'semantic':
           await this.pullQueued(id, cur.variant!);
           break;
+        case 'video':
+          await this.host.video.install();
+          break;
         case 'images':
           if (IS_MAC && !this.host.images.root()) await this.macDesktop(cur.variant === 'open-desktop');
           else await this.host.installImageModel(cur.variant ?? IMAGE_PRESETS[0].id);
@@ -666,6 +703,7 @@ export class Modules {
     if (id === 'voice') this.host.voice.cancel();
     else if (id === 'cutout') this.host.cutout.cancel();
     else if (id === 'images') this.host.images.cancelInstall();
+    else if (id === 'video') this.host.video.cancel();
   }
 
   /** Supprime les fichiers d'un module (uniquement ceux que le hub a installés). */
@@ -694,6 +732,9 @@ export class Modules {
         if (t) await this.ollamaDelete(t.name);
         break;
       }
+      case 'video':
+        this.host.video.remove();
+        break;
       case 'images':
         for (const m of (this.host.images.snapshot().imageModels ?? []).filter((x) => x.installed)) await this.host.deleteImageModel(m.id);
         break;
