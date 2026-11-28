@@ -422,3 +422,52 @@ legend .ico { vertical-align: -0.2em; margin-right: 2px; }
 .remote-mode .tabs button[data-view='web'],
 .remote-mode #quick-folder,
 .remote-mode #quick-obsidian { display: none !important; }
+
+/* ---------- Réglages › « Ajouter un modèle Ollama » ---------- */
+.oc-card {
+  margin-top: 8px; padding: 12px 14px; border-radius: 12px; border: 1px solid var(--line); background: rgba(255, 255, 255, 0.025);
+  transition: border-color 0.3s, box-shadow 0.3s;
+}
+.oc-card.flash { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+.oc { display: flex; flex-direction: column; gap: 10px; }
+.oc-intro { margin: 0; }
+.oc-section { display: flex; flex-direction: column; gap: 6px; padding-top: 10px; border-top: 1px dashed var(--line); }
+.oc-title { font-weight: 600; font-size: 13.5px; }
+.oc-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.oc-input { flex: 1 1 220px; min-width: 0; }
+.oc-hw { margin: 0; }
+.oc-catalog { display: flex; flex-direction: column; gap: 6px; }
+.oc-group { border: 1px solid var(--line); border-radius: 10px; padding: 6px 10px; }
+.oc-group > summary { cursor: pointer; padding: 3px 0; }
+.oc-model { display: flex; align-items: flex-start; gap: 10px; padding: 8px 0; border-top: 1px solid var(--line); }
+.oc-group > summary + .oc-model { margin-top: 4px; }
+.oc-model-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+.oc-model-top { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.oc-model-name { word-break: break-all; }
+.oc-model-desc { font-size: 12.5px; }
+.oc-model > .btn, .oc-model > .mod-state { flex-shrink: 0; }
+.oc-model.installed .oc-model-name { color: var(--ok); }
+.oc-cap { color: var(--ollama); border-color: color-mix(in srgb, var(--ollama) 40%, transparent); }
+.oc-fit { font-weight: 500; }
+.oc-fit-fits { color: var(--ok); border-color: rgba(143, 220, 107, 0.4); }
+.oc-fit-tight { color: var(--warn); border-color: rgba(242, 177, 76, 0.45); }
+.oc-fit-cpu { color: var(--muted); }
+.oc-fit-toobig { color: var(--err); border-color: color-mix(in srgb, var(--err) 45%, transparent); }
+.oc-fit-unknown { color: var(--muted); }
+.oc-pullbox { padding: 8px 10px; border: 1px solid color-mix(in srgb, var(--accent) 40%, transparent); border-radius: 10px; background: var(--accent-soft); }
+.oc-pull-head { display: flex; align-items: baseline; gap: 6px; }
+.oc-result { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 12.5px; padding: 6px 9px; border-radius: 8px; border: 1px solid var(--line); }
+.oc-result.ok { color: var(--ok); border-color: rgba(143, 220, 107, 0.4); }
+.oc-result.err { color: var(--err); border-color: color-mix(in srgb, var(--err) 45%, transparent); }
+.oc-free-result { font-size: 12.5px; min-height: 4px; }
+.oc-free-err { color: var(--err); font-size: 12.5px; }
+.oc-free-ok { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.oc-hit, .oc-quant { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 6px 0; border-top: 1px solid var(--line); }
+.oc-quants { display: flex; flex-direction: column; }
+.oc-inst { display: flex; flex-direction: column; gap: 6px; padding: 7px 0; border-top: 1px solid var(--line); }
+.oc-inst-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.oc-inst-actions, .oc-confirm-inline { display: inline-flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+.oc-use.active { color: var(--accent); }
+.oc-use-panel { display: flex; flex-direction: column; gap: 6px; padding: 8px 10px; border-radius: 10px; background: rgba(255, 255, 255, 0.03); border: 1px solid var(--line); }
+.oc-use-menu { margin-top: 2px; }
+.oc .mono { font-family: var(--mono); font-size: 12.5px; }

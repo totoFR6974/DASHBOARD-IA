@@ -111,6 +111,143 @@ export async function smokeModules(win: BrowserWindow, outDir: string, shot: (na
   await shot('modules-3-options-dictee');
   await js(`document.querySelector('#voice-settings .mod-opts-toggle').click()`);
 
+  // 2b. Bloc « Ajouter un modèle Ollama » : liste groupée, badge VRAM, champ libre (nom invalide refusé).
+  //     Rien n'est téléchargé ici ; l'essai réel d'un tout petit modèle est plus bas (HUB_SMOKE_PULL).
+  // Aucune boîte de dialogue ne doit s'ouvrir (alert / confirm bloqueraient le test et s'afficheraient sur l'écran de
+  // l'utilisateur) : on les remplace par des espions, et on échoue si le bloc en a déclenché une.
+  await js(`window.__dialogs = []; window.__origAlert = window.alert; window.__origConfirm = window.confirm; window.alert = (m) => { window.__dialogs.push('alert: ' + m); }; window.confirm = (m) => { window.__dialogs.push('confirm: ' + m); return false; }; void 0`);
+  const catalog = await js(`(async () => {
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+    document.querySelector('.tabs button[data-view="settings"]').click();
+    for (let i = 0; i < 80 && document.querySelectorAll('#ollama-catalog .oc-model').length < 15; i++) await sleep(250);
+    for (let i = 0; i < 40 && !document.querySelector('#oc-summary')?.textContent && !document.querySelector('.oc-stopped'); i++) await sleep(250);
+    const card = document.getElementById('ollama-catalog');
+    card?.scrollIntoView({ block: 'start' });
+    const type = async (text) => {
+      const input = document.getElementById('oc-free-input');
+      input.value = text;
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      await sleep(900);
+      return {
+        err: document.getElementById('oc-free-err')?.textContent?.trim() ?? null,
+        ok: document.getElementById('oc-free-ok')?.textContent?.trim() ?? null,
+        okFit: document.querySelector('#oc-free-ok .oc-fit')?.textContent ?? null,
+        disabled: document.getElementById('oc-free-install').disabled,
+      };
+    };
+    const models = [...document.querySelectorAll('#ollama-catalog .oc-model')];
+    const out = {
+      shown: !!card && card.offsetHeight > 0,
+      title: card?.querySelector('.mod-name')?.textContent,
+      summary: document.getElementById('oc-summary')?.textContent,
+      running: !document.querySelector('.oc-stopped'),
+      groups: [...document.querySelectorAll('#oc-catalog details')].map((d) => d.querySelector('summary b').textContent + ':' + d.querySelectorAll('.oc-model').length),
+      models: models.length,
+      badges: [...new Set(models.map((m) => m.querySelector('.oc-fit')?.textContent))],
+      withoutBadge: models.filter((m) => !m.querySelector('.oc-fit')).length,
+      qwen14: models.find((m) => m.dataset.model === 'qwen3:14b')?.querySelector('.oc-fit')?.textContent ?? null,
+      hw: document.querySelector('.oc-hw')?.textContent ?? null,
+      linkFromOllama: !!document.getElementById('ollama-add-model'),
+      library: !!document.getElementById('oc-library'),
+      installedRows: document.querySelectorAll('#oc-installed .oc-inst').length,
+      invalidTraversal: await type('../evil'),
+      invalidSpace: await type('qwen3 8b; rm -rf'),
+      invalidHf: await type('hf.co/x'),
+      validOllama: await type('qwen3:14b'),
+      validHf: await type('hf.co/unsloth/Qwen3-0.6B-GGUF:Q4_K_M'),
+    };
+    await type('');
+    return out;
+  })()`);
+  console.log(`Ajouter un modèle Ollama : ${JSON.stringify(catalog)}`);
+  await wait(400);
+  await shot('modules-3b-ollama-catalogue');
+  if (!catalog?.shown || catalog?.title !== 'Ajouter un modèle Ollama') throw new Error('Catalogue Ollama : le bloc « Ajouter un modèle Ollama » n’est pas affiché');
+  if (catalog.groups?.length !== 5 || catalog.models < 15 || catalog.models > 20) throw new Error(`Catalogue Ollama : liste groupée inattendue (${JSON.stringify(catalog.groups)})`);
+  if (catalog.withoutBadge || !catalog.badges?.length) throw new Error('Catalogue Ollama : un modèle de la liste n’a pas de badge « tient en VRAM »');
+  if (!catalog.linkFromOllama || !catalog.library) throw new Error('Catalogue Ollama : lien depuis la section Ollama ou lien ollama.com/library absent');
+  for (const k of ['invalidTraversal', 'invalidSpace', 'invalidHf']) {
+    if (!catalog[k]?.err || !catalog[k]?.disabled) throw new Error(`Catalogue Ollama : un nom invalide n’est pas refusé (${k} : ${JSON.stringify(catalog[k])})`);
+  }
+  if (catalog.validOllama?.err || !catalog.validOllama?.ok || !catalog.validOllama?.okFit) throw new Error(`Catalogue Ollama : « qwen3:14b » devrait être valide, avec un badge (${JSON.stringify(catalog.validOllama)})`);
+  if (catalog.validHf?.err || !catalog.validHf?.ok) throw new Error(`Catalogue Ollama : un nom hf.co valide est refusé (${JSON.stringify(catalog.validHf)})`);
+  if (catalog.running && !/RTX|GPU|carte graphique|mémoire/i.test(catalog.hw ?? '')) throw new Error('Catalogue Ollama : la machine n’est pas décrite (badge VRAM sans repère)');
+  // Le clic sur le lien de la section Ollama doit ramener au bloc.
+  const link = await js(`(async () => {
+    window.scrollTo(0, 0);
+    document.getElementById('view-settings').scrollTop = 0;
+    document.getElementById('ollama-add-model').click();
+    await new Promise((r) => setTimeout(r, 900));
+    return { flash: document.getElementById('ollama-catalog').classList.contains('flash') };
+  })()`);
+  console.log(`Lien depuis Réglages › Ollama : ${JSON.stringify(link)}`);
+  if (!link?.flash) throw new Error('Catalogue Ollama : le lien de la section Ollama ne mène pas au bloc');
+
+  // 2c. Essai réel (facultatif, HUB_SMOKE_PULL=smollm2:135m) : télécharge un tout petit modèle par l'interface, vérifie
+  //     qu'il apparaît dans les modèles installés et dans les menus, puis le supprime — seulement s'il n'y était pas avant.
+  const tiny = process.env.HUB_SMOKE_PULL?.trim();
+  if (tiny && catalog.running) {
+    const real = await js(`(async () => {
+      const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+      const name = ${JSON.stringify(tiny)};
+      const row = () => [...document.querySelectorAll('#oc-installed .oc-inst')].find((r) => r.dataset.model === name || r.dataset.model === name + ':latest');
+      if (row()) return { skipped: 'déjà installé : non touché' };
+      const input = document.getElementById('oc-free-input');
+      input.value = name;
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      await sleep(900);
+      document.getElementById('oc-free-install').click();
+      const seen = { progress: false };
+      for (let i = 0; i < 480 && !row(); i++) {
+        if (document.querySelector('#oc-pull .progress')) seen.progress = true;
+        if (document.querySelector('#oc-result.err')) return { error: document.getElementById('oc-result').textContent };
+        await sleep(500);
+      }
+      const installed = !!row();
+      const result = document.getElementById('oc-result')?.textContent ?? null;
+      const providers = await window.hub.listProviders(true);
+      const inMenu = JSON.stringify(providers).includes(name.split(':')[0]);
+      // « Utiliser pour… » : le panneau propose des agents Ollama et le repli par les menus.
+      // (le panneau s'ouvre déjà tout seul après l'installation ; le bouton le referme s'il est ouvert)
+      if (!document.querySelector('.oc-use-panel')) row()?.querySelector('.oc-use')?.click();
+      await sleep(300);
+      const usePanel = { roles: [...document.querySelectorAll('.oc-use-role')].map((b) => b.textContent), menu: document.querySelector('.oc-use-menu')?.textContent ?? null };
+      document.getElementById('ollama-catalog').scrollIntoView({ block: 'start' });
+      const shotReady = !!document.querySelector('.oc-use-panel');
+      // Affectation à un agent (données de test) : le message s'affiche dans le bloc, sans boîte de dialogue.
+      document.querySelector('.oc-use-role')?.click();
+      await sleep(800);
+      const assigned = document.getElementById('oc-result')?.textContent ?? null;
+      const usedBy = row()?.querySelector('.oc-inst-row .muted')?.textContent ?? null;
+      return { installed, seen, result, inMenu, usePanel, shotReady, assigned, usedBy, deletedReady: !!row()?.querySelector('.oc-delete') };
+    })()`);
+    console.log(`Essai réel de téléchargement (${tiny}) : ${JSON.stringify(real)}`);
+    await shot('modules-3c-ollama-installe');
+    if (!real?.skipped) {
+      if (real?.error || !real?.installed) throw new Error(`Catalogue Ollama : le téléchargement réel a échoué (${JSON.stringify(real)})`);
+      if (!real.seen?.progress || !real.inMenu) throw new Error(`Catalogue Ollama : pas de progression ou modèle absent des menus (${JSON.stringify(real)})`);
+      if (!real.usePanel?.roles?.length || !real.usePanel?.menu || !/répond maintenant/.test(real.assigned ?? '') || !/utilisé par/.test(real.usedBy ?? '')) {
+        throw new Error(`Catalogue Ollama : « Utiliser pour… » incomplet (${JSON.stringify(real)})`);
+      }
+      const del = await js(`(async () => {
+        const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+        const name = ${JSON.stringify(tiny)};
+        const row = () => [...document.querySelectorAll('#oc-installed .oc-inst')].find((r) => r.dataset.model === name || r.dataset.model === name + ':latest');
+        row().querySelector('.oc-delete').click();
+        await sleep(200);
+        const asked = !!row().querySelector('.oc-delete-yes');
+        row().querySelector('.oc-delete-yes').click();
+        for (let i = 0; i < 40 && row(); i++) await sleep(300);
+        return { asked, gone: !row(), message: document.getElementById('oc-result')?.textContent ?? null };
+      })()`);
+      console.log(`Suppression du modèle d'essai : ${JSON.stringify(del)}`);
+      if (!del?.asked || !del?.gone || !/supprimé/.test(del?.message ?? '')) throw new Error(`Catalogue Ollama : suppression du modèle d’essai incomplète (${JSON.stringify(del)})`);
+    }
+  }
+
+  const dialogs = await js(`(() => { const d = window.__dialogs; window.alert = window.__origAlert; window.confirm = window.__origConfirm; return d; })()`);
+  if (dialogs?.length) throw new Error(`Catalogue Ollama : une boîte de dialogue s’est ouverte (${JSON.stringify(dialogs)}) : tout doit rester dans l’interface`);
+
   // 3. Micro sans modèle → proposition d'installation.
   const offer = await js(`(async () => {
     const sleep = (ms) => new Promise((r) => setTimeout(r, ms));

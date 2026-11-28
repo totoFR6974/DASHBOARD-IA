@@ -1,5 +1,6 @@
 // Types partagés entre le process principal et l'interface.
 import type { Appearance } from './appearance';
+import type { Fit } from './ollama-catalog';
 import type { RemoteDiscovered, RemoteHubsState } from './remote-hub';
 // Réglages › Apparence : type, valeur par défaut et validation dans appearance.ts (réexportés ici).
 export { DEFAULT_APPEARANCE, sanitizeAppearance, type Appearance } from './appearance';
@@ -615,6 +616,89 @@ export interface OllamaUpdateInfo {
   error?: string;
 }
 
+// ---------- Catalogue de modèles Ollama (Réglages › Modules › « Ajouter un modèle Ollama ») ----------
+
+/** Un modèle Ollama installé sur ce PC. */
+export interface InstalledOllamaModel {
+  name: string;
+  sizeBytes: number;
+  modifiedAt?: string;
+  /** Lit les images (capacité « vision » déclarée par le modèle). */
+  vision: boolean;
+  /** Modèle d'embeddings (recherche par le sens) : ne sert pas à discuter. */
+  embedding: boolean;
+  /** Agents (par nom) qui utilisent ce modèle. */
+  usedBy: string[];
+}
+
+/** Machine : de quoi dire si un modèle tient en mémoire vidéo. */
+export interface OllamaHardware {
+  gpu: { name: string; vramGb: number } | null;
+  chip: { name: string; memoryGb: number } | null;
+  ramGb: number;
+}
+
+export interface OllamaCatalogState {
+  /** Le serveur Ollama répond. */
+  running: boolean;
+  installed: InstalledOllamaModel[];
+  /** Espace total pris par les modèles installés. */
+  totalBytes: number;
+  /** Espace libre sur le disque des modèles (absent si inconnu). */
+  freeDiskBytes?: number;
+  hardware: OllamaHardware;
+  /** Téléchargement en cours ou en attente (un seul à la fois). */
+  pulling: OllamaPullProgress | null;
+}
+
+export interface OllamaPullProgress {
+  model: string;
+  state: 'queued' | 'running' | 'done' | 'error';
+  message: string;
+  completed?: number;
+  total?: number;
+  /** Mise à jour d'un modèle déjà installé (re-téléchargement). */
+  update?: boolean;
+}
+
+/** Vérification d'un nom de modèle avant téléchargement (nom valide ? déjà installé ? tient en VRAM ? trop gros ?). */
+export interface OllamaModelCheck {
+  name: string;
+  valid: boolean;
+  /** Raison du refus quand valid = false. */
+  error?: string;
+  kind?: 'ollama' | 'hf';
+  installed: boolean;
+  /** Taille du téléchargement connue (Go décimaux) et d'où elle vient. */
+  sizeGb?: number;
+  sizeSource?: 'catalog' | 'installed' | 'huggingface';
+  /** Badge « tient dans ta carte graphique ». */
+  fit: Fit;
+  /** Plus de 20 Go : confirmation demandée avant de télécharger. */
+  big: boolean;
+  /** Espace libre insuffisant pour la taille connue. */
+  diskShort: boolean;
+}
+
+export interface HfModelHit {
+  /** « auteur/dépôt ». */
+  repo: string;
+  downloads: number;
+  likes: number;
+  updatedAt?: string;
+}
+
+export interface HfQuant {
+  /** Quantification (ex. Q4_K_M). */
+  quant: string;
+  sizeBytes: number;
+  /** Nom complet à installer : hf.co/auteur/dépôt:quantification. */
+  name: string;
+}
+
+/** À quoi affecter un modèle fraîchement installé : un agent Ollama existant ou un nouvel agent. */
+export type OllamaUseTarget = { roleId: string } | { newAgentName: string };
+
 export interface SetupProgress {
   task: 'ollama' | 'model' | 'obsidian' | 'ollama-update';
   state: 'running' | 'done' | 'error';
@@ -1003,6 +1087,8 @@ export type HubEvent =
   | { type: 'setup'; progress: SetupProgress }
   /** Résultat d'une vérification des mises à jour d'Ollama (au lancement ou à la demande). */
   | { type: 'ollamaUpdate'; info: OllamaUpdateInfo }
+  /** Progression du téléchargement d'un modèle Ollama du catalogue (installation ou mise à jour). */
+  | { type: 'ollamaPull'; progress: OllamaPullProgress }
   /** Une session Claude Code est apparue ou a changé (surveillance de ~/.claude/projects). */
   | { type: 'claudeSessions' }
   /** Nouveau calcul de conso Claude Code prêt. */
@@ -1255,6 +1341,21 @@ export interface HubApi {
   /** Télécharge un modèle Ollama (progression : événements 'setup'). */
   pullModel(name: string): Promise<void>;
   cancelSetup(): Promise<void>;
+  /** Catalogue : modèles installés (taille, usage), espace disque, machine, téléchargement en cours. */
+  ollamaModels(): Promise<OllamaCatalogState>;
+  /** Vérifie un nom (catalogue, champ libre ou hf.co/…) : validité, taille connue, badge « tient en VRAM ». */
+  ollamaModelCheck(name: string, sizeBytes?: number): Promise<OllamaModelCheck>;
+  /** Télécharge (ou met à jour) un modèle ; progression : événements 'ollamaPull'. Un seul à la fois. */
+  installOllamaModel(name: string, update?: boolean): Promise<void>;
+  cancelOllamaModel(): Promise<void>;
+  /** Supprime un modèle installé (jamais un nom absent de la liste d'Ollama). */
+  deleteOllamaModel(name: string): Promise<void>;
+  /** Recherche de dépôts GGUF sur Hugging Face (sans jeton). */
+  searchHfModels(query: string): Promise<HfModelHit[]>;
+  /** Quantifications disponibles d'un dépôt Hugging Face (« auteur/dépôt »). */
+  hfRepoQuants(repo: string): Promise<HfQuant[]>;
+  /** Affecte un modèle installé à un agent Ollama (ou crée un agent Ollama). */
+  useOllamaModel(name: string, target: OllamaUseTarget): Promise<{ roles: AgentRole[]; plannerRoleId: string }>;
   /** Ouvre un lien officiel (liste blanche : ollama.com, claude.ai, docs.claude.com, code.claude.com) dans le navigateur. */
   openExternal(url: string): Promise<void>;
   setOnboardingDone(done: boolean): Promise<void>;
@@ -1475,6 +1576,14 @@ export const HUB_METHODS = [
   'updateOllama',
   'pullModel',
   'cancelSetup',
+  'ollamaModels',
+  'ollamaModelCheck',
+  'installOllamaModel',
+  'cancelOllamaModel',
+  'deleteOllamaModel',
+  'searchHfModels',
+  'hfRepoQuants',
+  'useOllamaModel',
   'openExternal',
   'setOnboardingDone',
   'getUpdateState',
