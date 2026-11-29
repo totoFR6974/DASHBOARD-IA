@@ -76,6 +76,7 @@ import { JsonFile } from './store';
 import { DELEGATION_TOOLS, KNOWLEDGE_TOOLS, VIDEO_TOOLS, MCP_SERVER_NAME, McpServer, chooseNotesBase, type DelegableAgent, type DelegationResult } from './mcp-server';
 import { VideoTools } from './video-tools';
 import { formatChatFiche, formatToolResult, parseVideoCommand, VideoAnalyzer, WhisperBridge, type VideoProgress } from './video';
+import { formatAgents, formatHelp, formatNotes, IMAGE_USAGE, NOTES_USAGE, parseHubCommand, type AgentRow, type HubCommand, type NoteHit } from './hub-commands';
 import { defaultEmbedModel, EMBED_MODELS, SemanticIndex } from './semantic';
 import type { SemanticHit, SemanticStatus } from '../shared/types';
 import { defaultRoles, illustratorRole, imagePathsIn, OBSERVER_ID, observerRole, roleModel, WorkflowEngine, type TaskSpec, type WorkflowHost } from './workflows';
@@ -2573,6 +2574,9 @@ export class Hub {
     // « /video <lien> [demande] » : analyse locale de la vidéo (pas d'IA de la discussion sollicitée).
     const video = !all.length ? parseVideoCommand(typed) : null;
     if (video) return this.runVideoCommand(conv, typed, video);
+    // « /image », « /notes », « /agents », « /aide » : commandes du hub (jamais envoyées à Claude).
+    const hubCmd = !all.length ? parseHubCommand(typed) : null;
+    if (hubCmd) return this.runHubCommand(conv, typed, hubCmd);
     const infos = await this.listProviders();
     // Commande Claude Code (« /compact », « /context »…) : envoyée à Claude seul (les autres IA ne la connaissent pas).
     const slash = !all.length && isSlashCommand(typed) && conv.participants.some((p) => p.providerId === 'claude');
@@ -2581,7 +2585,8 @@ export class Hub {
       throw new Error('Aucune des IA cochées n’est disponible (voir Réglages)');
     }
 
-    const previous = [...conv.messages];
+    // Les messages du hub lui-même (/agents, /aide, /notes) ne sont pas du contexte pour les IA.
+    const previous = conv.messages.filter((m) => !m.hub);
     const now = Date.now();
     const turnId = randomUUID();
     const title = (
@@ -3116,6 +3121,172 @@ export class Hub {
       if (!hits.length) return `${head}\n${why}\nAucun passage trouvé.`;
       return `${head}\n${why}\n\n${hits.map((h, i) => `${i + 1}. ${h.title} — ${h.path}\n   ${h.excerpt}`).join('\n\n')}`;
     }
+  }
+
+  // ---------- Commandes du hub (« / » dans la saisie) ----------
+
+  /**
+   * /image, /notes, /agents, /aide : exécutées par le hub, sans solliciter l'IA de la discussion. La réponse est un
+   * message « Hub » (marqué `hub` : pas du contexte pour les IA). Seul /image appelle le moteur d'images.
+   */
+  private async runHubCommand(conv: Conversation, typed: string, cmd: HubCommand): Promise<Task[]> {
+    const now = Date.now();
+    const turnId = randomUUID();
+    const image = cmd.kind === 'image';
+    const userMsg: ChatMessage = { role: 'user', content: typed, at: now, turnId, ...(image ? {} : { hub: true }) };
+    conv.messages.push(userMsg);
+    if (conv.title === 'Nouvelle discussion') conv.title = typed.replace(/\s+/g, ' ').slice(0, 60);
+    conv.updatedAt = now;
+    const reply = (content: string, extra: Partial<ChatMessage> = {}): void => {
+      if (!this.db.data.conversations.includes(conv)) return;
+      conv.messages.push({ role: 'assistant', content, at: Date.now(), providerId: 'hub', turnId, hub: true, ...extra });
+      conv.updatedAt = Date.now();
+      this.db.save();
+      this.emit({ type: 'conversation', conversation: conv });
+    };
+
+    if (cmd.kind === 'aide') {
+      reply(formatHelp());
+      return [];
+    }
+    if (cmd.kind === 'agents') {
+      reply(formatAgents(await this.agentRows()));
+      return [];
+    }
+    if (cmd.kind === 'notes') {
+      if (!cmd.question) {
+        reply(NOTES_USAGE);
+        return [];
+      }
+      return [this.runNotesCommand(conv, typed, cmd.question, turnId, now, reply)];
+    }
+    // /image
+    if (!cmd.description) {
+      userMsg.hub = true; // mode d'emploi : pas une vraie demande d'image
+      reply(IMAGE_USAGE);
+      return [];
+    }
+    const role = this.settings.roles.find((r) => r.id === 'illustrateur' && IMAGE_PROVIDERS.has(r.providerId)) ?? this.settings.roles.find((r) => IMAGE_PROVIDERS.has(r.providerId));
+    const info = (await this.listProviders()).find((i) => i.id === (role?.providerId ?? 'comfyui'));
+    if (!info?.available) {
+      const why = info?.detail ?? 'moteur introuvable';
+      const todo = /Réglages/.test(why) ? '' : ' Installe-le dans Réglages › Images locales.';
+      userMsg.hub = true;
+      reply(`Le moteur d’images n’est pas prêt : ${why}.${todo} Ensuite, relance la commande.`);
+      return [];
+    }
+    // « Détourer » : on s'appuie sur la détection du fond transparent dans le prompt (comme l'agent Illustrateur).
+    const prompt = cmd.detoure ? `${cmd.description}, fond transparent` : cmd.description;
+    const task: Task = {
+      id: randomUUID(),
+      conversationId: conv.id,
+      turnId,
+      providerId: info.id,
+      model: role ? roleModel(role, info) : info.defaultModel,
+      agent: role?.name ?? 'Illustrateur',
+      title: typed.replace(/\s+/g, ' ').slice(0, 80),
+      prompt,
+      status: 'running',
+      createdAt: now,
+      startedAt: now,
+      output: '',
+      activity: [],
+    };
+    this.db.data.tasks.push(task);
+    if (this.db.data.tasks.length > MAX_TASKS) this.db.data.tasks.splice(0, this.db.data.tasks.length - MAX_TASKS);
+    this.db.save();
+    this.emit({ type: 'conversation', conversation: conv });
+    this.emit({ type: 'task', task });
+    this.runTask(conv, task, info, [], turnId);
+    return [task];
+  }
+
+  /** Lignes de /agents : agents du hub (Réglages › Agents), avec l'IA qui les fait tourner et leur disponibilité. */
+  private async agentRows(): Promise<AgentRow[]> {
+    const infos = await this.listProviders();
+    return this.settings.roles.map((r) => {
+      const info = infos.find((i) => i.id === r.providerId);
+      const manual = r.providerId.startsWith('web:');
+      return {
+        id: r.id,
+        name: r.name,
+        description: r.description,
+        ia: this.providerLabel(r.providerId, info ? roleModel(r, info) : r.model),
+        available: manual ? true : !!info?.available,
+        detail: info?.available || manual ? undefined : info?.detail ?? 'IA inconnue',
+        planner: r.id === this.settings.plannerRoleId,
+        manual,
+      };
+    });
+  }
+
+  /**
+   * /notes <question> : recherche dans les notes de la discussion (comme l'outil MCP chercher_notes) et affichage des
+   * passages avec leur note d'origine. Pseudo-tâche : la discussion est « occupée » le temps de la recherche.
+   */
+  private runNotesCommand(conv: Conversation, typed: string, question: string, turnId: string, now: number, reply: (content: string, extra?: Partial<ChatMessage>) => void): Task {
+    const task: Task = {
+      id: randomUUID(),
+      conversationId: conv.id,
+      turnId,
+      providerId: 'hub',
+      agent: 'Notes',
+      title: typed.replace(/\s+/g, ' ').slice(0, 80),
+      prompt: typed,
+      status: 'running',
+      createdAt: now,
+      startedAt: now,
+      output: '',
+      activity: [{ at: now, kind: 'info', text: '🔎 Recherche dans les notes…' }],
+    };
+    this.db.data.tasks.push(task);
+    if (this.db.data.tasks.length > MAX_TASKS) this.db.data.tasks.splice(0, this.db.data.tasks.length - MAX_TASKS);
+    const controller = new AbortController();
+    this.running.set(task.id, controller);
+    this.db.save();
+    this.emit({ type: 'conversation', conversation: conv });
+    this.emit({ type: 'task', task });
+    void (async () => {
+      try {
+        task.output = await this.notesAnswer(conv, question, controller.signal);
+        task.status = 'done';
+      } catch (err: any) {
+        task.status = controller.signal.aborted ? 'cancelled' : 'error';
+        task.error = controller.signal.aborted ? 'Recherche annulée' : String(err?.message ?? err);
+      } finally {
+        this.running.delete(task.id);
+        task.finishedAt = Date.now();
+        reply(task.status === 'done' ? task.output : task.status === 'cancelled' ? CANCELLED_TEXT : `⚠️ ${task.error ?? 'Erreur inconnue'}`, { taskId: task.id });
+        this.db.save();
+        this.emit({ type: 'task', task });
+        setTimeout(() => this.drainQueue(conv.id, task), 0);
+      }
+    })();
+    return task;
+  }
+
+  /** Texte de réponse de /notes : passages par le sens (index prêt), sinon par mots-clés, sinon quoi faire. */
+  private async notesAnswer(conv: Conversation, question: string, signal: AbortSignal): Promise<string> {
+    const { id: baseId, kb } = this.vaults.forConversation(conv);
+    const name = this.vaults.list().find((b) => b.id === baseId)?.name ?? baseId;
+    if (kb.missing) return `La base de notes « ${name} » est introuvable (dossier déplacé ou disque débranché). Vérifie-la dans l’onglet Connaissances.`;
+    let warning: string | undefined;
+    try {
+      // Index mis à jour au passage, sans attendre plus de quelques secondes ; jamais construit d'office (long).
+      const hits = await this.semantic.search(baseId, kb, question, { limit: 6, refresh: true, refreshBudgetMs: 8000 });
+      if (signal.aborted) throw new Error('annulé');
+      if (hits.length) return formatNotes(question, name, hits, 'sens');
+      warning = 'Aucun passage assez proche par le sens ; essai par mots-clés.';
+    } catch (err: any) {
+      if (signal.aborted) throw err;
+      warning = `Recherche par le sens indisponible (${String(err?.message ?? err).replace(/\s+/g, ' ')}) : résultats par mots-clés.`;
+    }
+    const hits: NoteHit[] = kb.searchNotes(question, 6, 600);
+    if (hits.length) return formatNotes(question, name, hits, 'mots', warning);
+    const empty = kb.listNotes().length === 0;
+    return empty
+      ? `Aucune note dans la base « ${name} » pour le moment. Ajoute des notes dans l’onglet Connaissances (ou lie un coffre existant), puis clique sur « Indexer » pour la recherche par le sens.`
+      : `Aucun passage trouvé dans la base « ${name} » pour « ${question} ».\n${warning}\nEssaie d’autres mots, ou clique sur « Indexer » dans l’onglet Connaissances pour activer la recherche par le sens.`;
   }
 
   /** Chemin absolu d'une note (validé) — utilisé par « Ouvrir dans Obsidian ». */
