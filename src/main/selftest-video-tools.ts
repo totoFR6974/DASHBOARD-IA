@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { resolveRootDir } from './data-root';
 import { exeName, macToolDirs } from './platform';
+import { WhisperBridge } from './video';
 import { checkRuns, finalizeBinary, findExecutable, FFMPEG_VERSION, TOOL_ASSETS, toolEnv, toolPlatform, VideoTools, YTDLP_VERSION } from './video-tools';
 
 type Check = (ok: boolean, label: string) => void;
@@ -123,6 +124,24 @@ export async function testVideoTools(check: Check): Promise<void> {
       /* sortie illisible : échec ci-dessous */
     }
     check(echoed[0] === arg && echoed[1] === 'ok', 'spawn sans shell : arguments et nom de fichier accentués, espaces, guillemets et « $ » transmis sans altération');
+
+    // ---------- Annulation de Whisper : l'interface est prévenue (données vides) ----------
+    {
+      const sent: { id: string; bytes: number }[] = [];
+      const bridge = new WhisperBridge((id, pcm) => void sent.push({ id, bytes: pcm.byteLength }));
+      const ac = new AbortController();
+      const p = bridge.request(Buffer.alloc(64), ac.signal).then(() => 'ok', (e) => String(e?.message ?? e));
+      ac.abort();
+      const r1 = await p;
+      check(r1 === 'Analyse annulée' && sent.length === 2 && sent[0].bytes === 64 && sent[1].bytes === 0 && sent[1].id === sent[0].id, 'WhisperBridge : annulation → demande d’arrêt (données vides, même identifiant) envoyée à l’interface');
+      sent.length = 0;
+      const r2 = await bridge.request(Buffer.alloc(8), new AbortController().signal, 30).then(() => 'ok', (e) => String(e?.message ?? e));
+      check(/pas répondu à temps/.test(r2) && sent.length === 2 && sent[1].bytes === 0, 'WhisperBridge : délai dépassé → même demande d’arrêt');
+      sent.length = 0;
+      const ok = bridge.request(Buffer.alloc(8), new AbortController().signal).then(() => 'ok');
+      bridge.done(sent[0].id, []);
+      check((await ok) === 'ok' && sent.length === 1, 'WhisperBridge : réponse normale → aucune demande d’arrêt');
+    }
 
     // ---------- Dossier des données et configuration de l'appli Mac ----------
     const mac = resolveRootDir({ appDir: '/app', isPackaged: true, appDataDir: '/Users/test/Library/Application Support', smoke: false });
