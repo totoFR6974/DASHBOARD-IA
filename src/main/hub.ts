@@ -78,6 +78,7 @@ import { JsonFile } from './store';
 import { DELEGATION_TOOLS, KNOWLEDGE_TOOLS, MODEL_TOOLS, VIDEO_TOOLS, MCP_SERVER_NAME, McpServer, chooseNotesBase, type DelegableAgent, type DelegationResult } from './mcp-server';
 import { VideoTools } from './video-tools';
 import { formatChatFiche, formatToolResult, parseVideoCommand, VideoAnalyzer, WhisperBridge, type NotesSearch, type VideoProgress } from './video';
+import { claudeSynthesizer } from './video-synth-claude';
 import type { NoteHit } from './video-facts';
 import { formatAgents, formatHelp, formatNotes, IMAGE_USAGE, NOTES_USAGE, parseHubCommand, type AgentRow, type HubCommand, type NoteHit as HubNoteHit } from './hub-commands';
 import { defaultEmbedModel, EMBED_MODELS, SemanticIndex } from './semantic';
@@ -555,6 +556,8 @@ export class Hub {
       visionModel: () => this.videoVisionModel(),
       writerModel: () => this.videoWriterModel(),
       synthesisModel: () => this.videoSynthesisModel(),
+      synthesisClaude: () => this.settings.videoSynthesisClaude === true,
+      claudeSynthesis: claudeSynthesizer(() => this.providers.get('claude'), () => this.workspaceDir),
       whisperReady: () => this.voice.status().models.some((m) => m.installedVariants.length > 0),
       transcribe: (pcm, signal) => this.whisper.request(pcm, signal),
     });
@@ -3718,6 +3721,7 @@ export class Hub {
     if (typeof next.delegationEnabled === 'boolean') s.delegationEnabled = next.delegationEnabled;
     if (typeof next.notesSearchAllBases === 'boolean') s.notesSearchAllBases = next.notesSearchAllBases;
     if (typeof next.conversationNotes === 'boolean') s.conversationNotes = next.conversationNotes;
+    if (typeof next.videoSynthesisClaude === 'boolean') s.videoSynthesisClaude = next.videoSynthesisClaude;
     if (typeof next.videoSynthesisModel === 'string') s.videoSynthesisModel = next.videoSynthesisModel.trim().slice(0, 200);
     if (typeof next.ollamaUpdateCheck === 'boolean') s.ollamaUpdateCheck = next.ollamaUpdateCheck;
     if (typeof next.autoUpdate === 'boolean') s.autoUpdate = next.autoUpdate;

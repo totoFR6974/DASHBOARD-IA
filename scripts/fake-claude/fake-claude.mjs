@@ -33,6 +33,8 @@
 //   echo              répète le texte qui suit le mot-clé
 //   perm              (session persistante, --permission-prompt-tool stdio) demande l'autorisation d'écrire un
 //                     fichier (control_request can_use_tool) et attend la réponse du hub (control_response)
+//   video-synth       synthèse de fiche vidéo (passe 2) : sections « En 5 lignes », « Actions par étape », « Prudence »
+//                     (+ « Réponse à ta demande » si la consigne en demande une), sans outil, texte reconnaissable
 //   steps             trois étapes avec outil (~0,5 s chacune, « étapes : <n> » pour en changer le nombre) : un message
 //                     reçu PENDANT le tour est lu à l'étape suivante et pris en compte dans le même tour, comme le vrai
 // Session persistante, comme le vrai Claude (vérifié avec Claude Code 2.1) :
@@ -118,9 +120,9 @@ if (argv[0] === 'agents') {
 // ---------- Arguments du mode -p ----------
 
 const VALUE = new Set(['--output-format', '--input-format', '--permission-mode', '--model', '--resume', '--append-system-prompt', '--append-system-prompt-file', '--effort', '--session-id', '--permission-prompt-tool']);
-const MULTI = new Set(['--mcp-config', '--allowedTools', '--add-dir']);
-const FLAGS = new Set(['-p', '--print', '--verbose', '--include-partial-messages', '--fork-session']);
-const opts = { print: false, verbose: false, partial: false, fork: false, mcpConfig: [], allowedTools: [], addDir: [] };
+const MULTI = new Set(['--mcp-config', '--allowedTools', '--add-dir', '--tools']);
+const FLAGS = new Set(['-p', '--print', '--verbose', '--include-partial-messages', '--fork-session', '--strict-mcp-config', '--disable-slash-commands', '--no-session-persistence']);
+const opts = { print: false, verbose: false, partial: false, fork: false, mcpConfig: [], allowedTools: [], addDir: [], tools: null };
 for (let i = 0; i < argv.length; i++) {
   const a = argv[i];
   if (FLAGS.has(a)) {
@@ -128,11 +130,15 @@ for (let i = 0; i < argv.length; i++) {
     if (a === '--verbose') opts.verbose = true;
     if (a === '--include-partial-messages') opts.partial = true;
     if (a === '--fork-session') opts.fork = true;
+    if (a === '--strict-mcp-config') opts.strictMcp = true;
+    if (a === '--disable-slash-commands') opts.noSlash = true;
+    if (a === '--no-session-persistence') opts.noPersist = true;
   } else if (VALUE.has(a)) {
     if (i + 1 >= argv.length) die(`error: option '${a} <value>' argument missing`);
     opts[a.slice(2)] = argv[++i];
   } else if (MULTI.has(a)) {
-    const key = { '--mcp-config': 'mcpConfig', '--allowedTools': 'allowedTools', '--add-dir': 'addDir' }[a];
+    const key = { '--mcp-config': 'mcpConfig', '--allowedTools': 'allowedTools', '--add-dir': 'addDir', '--tools': 'tools' }[a];
+    if (key === 'tools') opts.tools = [];
     let n = 0;
     while (i + 1 < argv.length && !argv[i + 1].startsWith('--')) {
       opts[key].push(argv[++i]);
@@ -730,6 +736,14 @@ switch (scenario) {
     const reset = Math.floor(Date.now() / 1000) + 2 * 3600;
     finish(true, `Claude AI usage limit reached|${reset}`);
     if (!LIVE) process.exitCode = 1;
+    break;
+  }
+  case 'video-synth': {
+    rateLimit();
+    const asked = /Demande de l’utilisateur/.test(prompt);
+    const reponse = asked ? ['## Réponse à ta demande', 'Oui, utile (rédigé par le faux Claude) : 8 crédits par jour [0:00].', ''] : [];
+    await assistantMessage([...reponse, '## En 5 lignes', '- Budget de 8 crédits par jour, rédigé par le faux Claude [0:00]', '', '## Actions par étape', '### Pub', '- [ ] Régler le budget à 8 crédits par jour [0:00]', '', '## Prudence', '- Le sponsor n’est pas annoncé [0:00]'].join(String.fromCharCode(10)));
+    finish();
     break;
   }
   case 'crash':

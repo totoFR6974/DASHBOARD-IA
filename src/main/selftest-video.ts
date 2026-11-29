@@ -117,6 +117,7 @@ import {
   uncoveredFacts,
   verifyComparison,
 } from './video-checks';
+import { testVideoClaude } from './selftest-video-claude';
 import { findExecutable, isAllowedToolUrl, TOOL_ASSETS, toolPlatform, VideoTools } from './video-tools';
 
 type Check = (ok: boolean, label: string) => void;
@@ -158,6 +159,7 @@ export async function testVideo(check: Check): Promise<void> {
     testTools(check, root);
     await testAnalyzerCache(check, root);
     await testPipeline(check, root);
+    await testVideoClaude(check, root);
     await testWhisperBridge(check);
     await testMcp(check);
   } finally {

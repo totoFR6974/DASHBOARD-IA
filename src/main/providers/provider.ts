@@ -30,6 +30,11 @@ export interface RunContext {
   mcpConfigPath?: string;
   /** Outils autorisés sans confirmation (Claude : --allowedTools). */
   allowedTools?: string[];
+  /**
+   * Claude : appel ponctuel SANS outil (--tools "" : ni fichier, ni commande), sans serveur MCP, sans commande ni
+   * compétence, sans session gardée sur disque. Pour une réponse unique à partir du seul prompt (ex. synthèse vidéo).
+   */
+  noTools?: boolean;
   /** Variables d'environnement en plus pour le process. */
   extraEnv?: Record<string, string>;
   /** Consigne système ajoutée (Claude : --append-system-prompt) : présentation du hub, agents, règles. */
