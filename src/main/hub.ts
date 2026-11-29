@@ -77,7 +77,7 @@ import { CancelledError, type Provider, type RunContext, type RunResult } from '
 import { JsonFile } from './store';
 import { DELEGATION_TOOLS, KNOWLEDGE_TOOLS, MODEL_TOOLS, VIDEO_TOOLS, MCP_SERVER_NAME, McpServer, chooseNotesBase, type DelegableAgent, type DelegationResult } from './mcp-server';
 import { VideoTools } from './video-tools';
-import { formatChatFiche, formatToolResult, parseVideoCommand, VideoAnalyzer, WhisperBridge, type NotesSearch, type VideoProgress } from './video';
+import { formatChatFiche, formatToolResult, parseVideoCommand, VideoAnalyzer, WhisperBridge, type NotesSearch, type VideoMethode, type VideoProgress } from './video';
 import { claudeSynthesizer } from './video-synth-claude';
 import type { NoteHit } from './video-facts';
 import { formatAgents, formatHelp, formatNotes, IMAGE_USAGE, NOTES_USAGE, parseHubCommand, type AgentRow, type HubCommand, type NoteHit as HubNoteHit } from './hub-commands';
@@ -2641,7 +2641,7 @@ export class Hub {
       this.emit({ type: 'conversation', conversation: conv });
       return [];
     }
-    // « /video <lien> [demande] » : analyse locale de la vidéo (pas d'IA de la discussion sollicitée).
+    // « /video <lien> [llm|haiku] [demande] » (ou /analyse) : analyse locale de la vidéo (pas d'IA de la discussion sollicitée).
     const video = !all.length ? parseVideoCommand(typed) : null;
     if (video) return this.runVideoCommand(conv, typed, video);
     // « /image », « /notes », « /agents », « /aide » : commandes du hub (jamais envoyées à Claude).
@@ -2811,7 +2811,7 @@ export class Hub {
    * « /video <lien> [demande] » dans la discussion : une pseudo-tâche (annulable, file d'attente et « occupé » comme
    * une réponse normale) qui suit la progression, puis la fiche est postée comme réponse (images jointes à part).
    */
-  private async runVideoCommand(conv: Conversation, typed: string, cmd: { input: string; demande: string }): Promise<Task[]> {
+  private async runVideoCommand(conv: Conversation, typed: string, cmd: { input: string; demande: string; methode?: VideoMethode }): Promise<Task[]> {
     const now = Date.now();
     const turnId = randomUUID();
     conv.messages.push({ role: 'user', content: typed, at: now, turnId });
@@ -2844,9 +2844,11 @@ export class Hub {
     void (async () => {
       let images: string[] = [];
       try {
-        if (!cmd.input) throw new Error('Utilisation : /video <lien YouTube ou chemin du fichier> [ce que tu cherches dans la vidéo]');
+        if (!cmd.input) throw new Error('Utilisation : /video <lien YouTube ou chemin du fichier> [llm|haiku] [ce que tu cherches dans la vidéo]\nllm = synthèse par le modèle local, haiku = synthèse par Claude Haiku ; sans rien = réglage du module Vidéo.');
         const notes = this.videoNotesFor(conv, this.vaults.forConversation(conv).id, !!conv.useKnowledge);
-        const r = await this.videoAnalyzer.analyze(cmd.input, { demande: cmd.demande || undefined, notes }, controller.signal, (p) => this.noteVideoProgress(task, p));
+        // Méthode tapée dans la commande (llm / haiku) ; sinon le réglage par défaut du module Vidéo.
+        const synthClaude = cmd.methode ? cmd.methode === 'haiku' : undefined;
+        const r = await this.videoAnalyzer.analyze(cmd.input, { demande: cmd.demande || undefined, notes, synthClaude }, controller.signal, (p) => this.noteVideoProgress(task, p));
         task.output = formatChatFiche(r);
         images = r.images.map((i) => i.path);
         if (images.length) task.images = images;

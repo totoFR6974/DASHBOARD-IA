@@ -41,7 +41,7 @@ const FR: Record<string, string> = {
   'fewer-permission-prompts': 'Autorise d’avance les commandes sûres les plus utilisées',
   'update-config': 'Modifie les réglages de Claude Code (settings.json)',
   run: 'Lance l’application du projet pour voir un changement',
-  video: 'Analyse une vidéo en local (YouTube ou fichier) et en fait une fiche légère : texte horodaté et images clés',
+  video: 'Analyse une vidéo (YouTube ou fichier) et en fait une fiche ; ajoute « llm » (modèle local) ou « haiku » (Claude Haiku) après le lien pour choisir la synthèse',
   image: 'Génère une image avec le moteur d’images local ; avec --detoure, elle est aussi détourée (fond transparent)',
   notes: 'Cherche par le sens dans tes notes et montre les passages trouvés avec leur note (sans IA)',
   aide: 'Affiche la liste des fonctions du hub, une ligne chacune',
@@ -56,7 +56,7 @@ const LOCAL_COMMANDS: ClaudeCommand[] = [
   { name: 'notes', description: FR.notes, argumentHint: '<ta question>', builtin: true },
   { name: 'agents', description: FR.agents, builtin: true },
   { name: 'aide', description: FR.aide, aliases: ['help'], builtin: true },
-  { name: 'video', description: FR.video, argumentHint: '<lien YouTube> [ce que tu cherches]', builtin: true },
+  { name: 'video', description: FR.video, argumentHint: '<lien YouTube> [llm|haiku] [ce que tu cherches]', aliases: ['analyse'], builtin: true },
 ];
 
 /** Noms pris par le hub (y compris alias) : la commande de Claude du même nom n'est pas proposée. */

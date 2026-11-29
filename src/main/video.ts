@@ -293,17 +293,46 @@ export function parseVideoInput(raw: string, fsx: FsProbe = realFs): VideoInput 
   return { kind: 'file', id, path: abs };
 }
 
-/** « /video <lien ou "chemin"> [demande] » → entrée + demande ; null si ce n'est pas la commande. */
-export function parseVideoCommand(text: string): { input: string; demande: string } | null {
-  const m = /^\/video(?:\s+([\s\S]*))?$/i.exec(String(text ?? '').trim());
+/** Méthode de synthèse choisie dans la commande : « local » (modèle Ollama) ou « haiku » (Claude Haiku). */
+export type VideoMethode = 'local' | 'haiku';
+
+/** Mot de méthode (avec ou sans « -- ») → méthode ; null si ce n'en est pas un. */
+function methodeOf(word: string): VideoMethode | null {
+  const w = word.toLowerCase().replace(/^--?/, '');
+  if (w === 'haiku' || w === 'claude') return 'haiku';
+  if (w === 'llm' || w === 'local' || w === 'ollama') return 'local';
+  return null;
+}
+
+/**
+ * « /video <lien ou "chemin"> [llm|haiku] [demande] » (alias « /analyse ») → entrée, méthode et demande ; null si ce
+ * n'est pas la commande. La méthode peut aussi précéder le lien ; absente = réglage par défaut du module Vidéo.
+ */
+export function parseVideoCommand(text: string): { input: string; demande: string; methode?: VideoMethode } | null {
+  const m = /^\/(?:video|analyse|analyser)(?:\s+([\s\S]*))?$/i.exec(String(text ?? '').trim());
   if (!m) return null;
-  const rest = (m[1] ?? '').trim();
-  if (!rest) return { input: '', demande: '' };
+  let rest = (m[1] ?? '').trim();
+  let methode: VideoMethode | undefined;
+  const lead = /^(\S+)\s+([\s\S]+)$/.exec(rest);
+  if (lead && methodeOf(lead[1])) {
+    methode = methodeOf(lead[1])!;
+    rest = lead[2].trim();
+  }
+  if (!rest) return { input: '', demande: '', ...(methode ? { methode } : {}) };
+  let input: string;
+  let after: string;
   const q = /^(["'])(.+?)\1\s*([\s\S]*)$/.exec(rest);
-  if (q) return { input: q[2], demande: q[3].trim() };
-  const sp = rest.search(/\s/);
-  if (sp < 0) return { input: rest, demande: '' };
-  return { input: rest.slice(0, sp), demande: rest.slice(sp + 1).trim() };
+  if (q) [input, after] = [q[2], q[3].trim()];
+  else {
+    const sp = rest.search(/\s/);
+    [input, after] = sp < 0 ? [rest, ''] : [rest.slice(0, sp), rest.slice(sp + 1).trim()];
+  }
+  const next = /^(\S+)(?:\s+([\s\S]*))?$/.exec(after);
+  if (!methode && next && methodeOf(next[1])) {
+    methode = methodeOf(next[1])!;
+    after = (next[2] ?? '').trim();
+  }
+  return { input, demande: after, ...(methode ? { methode } : {}) };
 }
 
 // ---------- Horodatages et liens ----------

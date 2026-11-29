@@ -202,6 +202,15 @@ function testLinks(check: Check, root: string): void {
   check(JSON.stringify(parseVideoCommand('/video')) === JSON.stringify({ input: '', demande: '' }), '/video seul');
   check(parseVideoCommand(`/video ${YT}`)?.demande === '', '/video sans demande');
   check(parseVideoCommand('/videos x') === null && parseVideoCommand('bonjour') === null, 'autres textes ignorés');
+  const c3 = parseVideoCommand(`/video ${YT} haiku quels conseils pour la pub ?`);
+  check(c3?.input === YT && c3.methode === 'haiku' && c3.demande === 'quels conseils pour la pub ?', '/video lien haiku + demande');
+  const c4 = parseVideoCommand(`/analyse ${YT} LLM`);
+  check(c4?.input === YT && c4.methode === 'local' && c4.demande === '', '/analyse lien LLM (alias, majuscules)');
+  const c5 = parseVideoCommand(`/video haiku ${YT} résume`);
+  check(c5?.input === YT && c5.methode === 'haiku' && c5.demande === 'résume', '/video haiku avant le lien');
+  const c6 = parseVideoCommand(`/video ${YT} local`);
+  check(c6?.methode === 'local' && parseVideoCommand(`/video ${YT} explique le modèle llm`)?.methode === undefined, 'méthode seulement juste après le lien');
+  check(parseVideoCommand(`/video ${YT} de quoi ça parle ?`)?.methode === undefined, 'sans méthode : réglage par défaut');
   check(isAbsolute(abs), 'chemin de test absolu');
 }
 

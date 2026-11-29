@@ -44,7 +44,7 @@ const HELP_LINES: { usage: string; text: string }[] = [
   { usage: '/image [--detoure] <description>', text: 'génère une image avec le moteur d’images local (--detoure : fond transparent en plus)' },
   { usage: '/notes <question>', text: 'cherche par le sens dans tes notes et montre les passages trouvés, sans IA' },
   { usage: '/agents', text: 'liste les agents du hub et ce que fait chacun' },
-  { usage: '/video <lien YouTube> [question]', text: 'analyse une vidéo en local et en fait une fiche légère' },
+  { usage: '/video <lien YouTube> [llm|haiku] [question]', text: 'analyse une vidéo et en fait une fiche légère ; « llm » = synthèse locale, « haiku » = synthèse par Claude Haiku, rien = réglage par défaut (aussi : /analyse)' },
   { usage: '/aide', text: 'affiche cette liste (aussi : /help)' },
 ];
 
