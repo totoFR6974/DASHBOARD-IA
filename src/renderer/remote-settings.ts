@@ -4,9 +4,10 @@
 import type { HubApi } from '../shared/types';
 import type { RemoteDiscovered, RemoteHubsState } from '../shared/remote-hub';
 import { icon } from './icons';
+import { confirmDialog } from './dialogs';
 
 let hubApi: HubApi;
-let notify: (msg: string) => void = () => undefined;
+let notify: (msg: string, kind?: 'info' | 'ok' | 'error') => void = () => undefined;
 let last: RemoteHubsState | null = null;
 let found: RemoteDiscovered[] | null = null;
 let searching = false;
@@ -91,8 +92,9 @@ function render(state: RemoteHubsState): void {
       openBtn.dataset.remoteOpen = h.id;
       openBtn.style.marginLeft = 'auto';
       const remove = button('Retirer', () => {
-        if (!confirm(`Retirer « ${h.name} » ?\n\nCe hub ne pourra plus le piloter ; il faudra l’associer à nouveau avec un code.`)) return;
-        void hubApi.removeRemoteHub(h.id).then(render, (err) => notify(err?.message ?? String(err)));
+        void confirmDialog(`Retirer « ${h.name} » ?\n\nCe hub ne pourra plus le piloter ; il faudra l’associer à nouveau avec un code.`, { okLabel: 'Retirer', danger: true }).then((ok) => {
+          if (ok) void hubApi.removeRemoteHub(h.id).then(render, (err) => notify(err?.message ?? String(err), 'error'));
+        });
       });
       card.append(el('span', `dot ${h.open ? 'on' : same ? 'on' : 'off'}`), el('span', 'name', h.name), detail, openBtn, remove);
       list.append(card);
@@ -228,7 +230,7 @@ function renderQuick(state: RemoteHubsState): void {
   }
 }
 
-export function initRemoteSettings(hub: HubApi, toast: (msg: string) => void): void {
+export function initRemoteSettings(hub: HubApi, toast: (msg: string, kind?: 'info' | 'ok' | 'error') => void): void {
   hubApi = hub;
   notify = toast;
   hub.onEvent((ev) => {

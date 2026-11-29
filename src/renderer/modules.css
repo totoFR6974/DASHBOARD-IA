@@ -473,3 +473,44 @@ legend .ico { vertical-align: -0.2em; margin-right: 2px; }
 .oc-use-panel { display: flex; flex-direction: column; gap: 6px; padding: 8px 10px; border-radius: 10px; background: rgba(255, 255, 255, 0.03); border: 1px solid var(--line); }
 .oc-use-menu { margin-top: 2px; }
 .oc .mono { font-family: var(--mono); font-size: 12.5px; }
+
+/* ---------- Messages (toasts) et fenêtres de question : remplacent alert / confirm / prompt ---------- */
+#toast-stack {
+  position: fixed; z-index: 500; right: 18px; bottom: 18px; width: min(380px, calc(100vw - 36px));
+  display: flex; flex-direction: column; gap: 8px; pointer-events: none;
+}
+.toast {
+  pointer-events: auto; cursor: pointer; padding: 10px 14px; border-radius: 12px; font-size: 13px; line-height: 1.45; white-space: pre-line;
+  overflow-wrap: anywhere; color: var(--text); border: 1px solid var(--line-strong); border-left: 3px solid var(--accent);
+  background: color-mix(in srgb, var(--base) 94%, var(--text)); box-shadow: 0 18px 44px -18px rgba(0, 0, 0, 0.7);
+  animation: menuIn 0.22s var(--ease);
+}
+.toast:hover { border-color: rgb(var(--accent-rgb) / 0.5); }
+.toast-ok { border-left-color: var(--ok); }
+.toast-error {
+  border-color: color-mix(in srgb, var(--err) 55%, transparent); border-left-color: var(--err);
+  background: color-mix(in srgb, var(--err) 14%, color-mix(in srgb, var(--base) 94%, var(--text)));
+}
+.toast.leaving { opacity: 0; transform: translateY(6px); transition: opacity 0.2s, transform 0.2s; }
+
+.dlg {
+  position: fixed; inset: 0; z-index: 450; display: grid; place-items: center; padding: 24px;
+  background: color-mix(in srgb, var(--base) 62%, transparent); backdrop-filter: blur(6px); animation: fadeIn 0.18s ease;
+}
+.dlg-panel {
+  width: min(460px, 100%); max-height: calc(100vh - 48px); display: flex; flex-direction: column; gap: 16px; padding: 18px 20px; overflow: hidden;
+  color: var(--text); border: 1px solid var(--line-strong); border-radius: 16px; background: color-mix(in srgb, var(--base) 95%, var(--text));
+  box-shadow: 0 30px 80px -24px rgba(0, 0, 0, 0.85); animation: menuIn 0.22s var(--ease);
+}
+.dlg-body { display: flex; flex-direction: column; gap: 8px; overflow-y: auto; }
+.dlg-title { font-size: 15px; font-weight: 600; line-height: 1.4; overflow-wrap: anywhere; }
+.dlg-detail { font-size: 13px; line-height: 1.5; color: var(--muted); white-space: pre-line; overflow-wrap: anywhere; }
+.dlg-input {
+  width: 100%; box-sizing: border-box; padding: 8px 10px; border-radius: 10px; font: inherit; color: var(--text);
+  background: var(--bg); border: 1px solid var(--line-strong);
+}
+.dlg-input:focus { outline: none; border-color: var(--accent); }
+.dlg-actions { display: flex; justify-content: flex-end; gap: 8px; flex-wrap: wrap; }
+
+/* Réponses des commandes du hub (/agents, /aide, /notes) */
+.tag.p-hub { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 40%, transparent); background: color-mix(in srgb, var(--accent) 8%, transparent); }

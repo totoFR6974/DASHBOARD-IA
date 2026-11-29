@@ -8,6 +8,7 @@
 // 5. erreur de l'Illustrateur sans ComfyUI → message clair + bouton vers la carte « Images locales » ;
 // 6. recherche par le sens sans modèle (si c'est le cas sur ce PC) → même proposition.
 import type { BrowserWindow } from 'electron';
+import { dialogHook } from './smoke-ui';
 import { copyFileSync, existsSync, mkdirSync, readdirSync, statSync } from 'node:fs';
 import { join, relative } from 'node:path';
 
@@ -113,9 +114,10 @@ export async function smokeModules(win: BrowserWindow, outDir: string, shot: (na
 
   // 2b. Bloc « Ajouter un modèle Ollama » : liste groupée, badge VRAM, champ libre (nom invalide refusé).
   //     Rien n'est téléchargé ici ; l'essai réel d'un tout petit modèle est plus bas (HUB_SMOKE_PULL).
-  // Aucune boîte de dialogue ne doit s'ouvrir (alert / confirm bloqueraient le test et s'afficheraient sur l'écran de
-  // l'utilisateur) : on les remplace par des espions, et on échoue si le bloc en a déclenché une.
-  await js(`window.__dialogs = []; window.__origAlert = window.alert; window.__origConfirm = window.confirm; window.alert = (m) => { window.__dialogs.push('alert: ' + m); }; window.confirm = (m) => { window.__dialogs.push('confirm: ' + m); return false; }; void 0`);
+  // Aucune boîte de dialogue ne doit s'ouvrir : ni du système (alert / confirm / prompt bloqueraient le test et
+  // s'afficheraient sur l'écran de l'utilisateur), ni question du hub (fenêtre `.dlg`) : ce bloc se règle sans en poser.
+  // Le piège répond « Annuler » à toute question et la note ; on échoue si le bloc en a déclenché une.
+  await js(dialogHook(false));
   const catalog = await js(`(async () => {
     const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     document.querySelector('.tabs button[data-view="settings"]').click();
@@ -245,7 +247,7 @@ export async function smokeModules(win: BrowserWindow, outDir: string, shot: (na
     }
   }
 
-  const dialogs = await js(`(() => { const d = window.__dialogs; window.alert = window.__origAlert; window.confirm = window.__origConfirm; return d; })()`);
+  const dialogs = await js(`[...(window.__native || []), ...(window.__dlgLog || []).map((t) => 'question du hub: ' + t)]`);
   if (dialogs?.length) throw new Error(`Catalogue Ollama : une boîte de dialogue s’est ouverte (${JSON.stringify(dialogs)}) : tout doit rester dans l’interface`);
 
   // 3. Micro sans modèle → proposition d'installation.

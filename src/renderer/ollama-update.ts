@@ -7,7 +7,7 @@ import { icon } from './icons';
 
 const st = {
   hub: null as HubApi | null,
-  toast: (_msg: string) => undefined as void,
+  toast: (_msg: string, _kind?: 'info' | 'ok' | 'error') => undefined as void,
   info: null as OllamaUpdateInfo | null,
   progress: null as SetupProgress | null,
   checking: false,
@@ -39,7 +39,7 @@ function updateNavDot(): void {
   nav.title = on ? `Réglages — Ollama v${st.info?.latest} disponible` : 'Réglages';
 }
 
-export function initOllamaUpdate(deps: { hub: HubApi; toast: (msg: string) => void }): void {
+export function initOllamaUpdate(deps: { hub: HubApi; toast: (msg: string, kind?: 'info' | 'ok' | 'error') => void }): void {
   st.hub = deps.hub;
   st.toast = deps.toast;
   deps.hub.onEvent((ev: HubEvent) => {
@@ -62,7 +62,7 @@ async function check(force: boolean): Promise<void> {
     st.info = await st.hub.ollamaUpdateInfo(force);
     updateNavDot();
   } catch (err: any) {
-    st.toast(err?.message ?? String(err));
+    st.toast(err?.message ?? String(err), 'error');
   } finally {
     st.checking = false;
     renderOllamaUpdate();

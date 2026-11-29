@@ -224,7 +224,7 @@ export function renderAppearanceSettings(): void {
   else ui.sync();
 }
 
-export function initAppearance(hub: HubApi, toast: (msg: string) => void, stored: unknown): void {
+export function initAppearance(hub: HubApi, toast: (msg: string, kind?: 'info' | 'ok' | 'error') => void, stored: unknown): void {
   hubApi = hub;
   notify = toast;
   // Réglages illisibles (moteur qui ne répond pas) : on garde celle passée au démarrage (?ap=, appearance-boot.ts).

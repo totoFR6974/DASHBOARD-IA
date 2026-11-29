@@ -11,7 +11,7 @@ export interface SemanticDeps {
   /** Base affichée dans l'onglet Connaissances. */
   getBase: () => string;
   openNote: (path: string) => void;
-  toast: (msg: string) => void;
+  toast: (msg: string, kind?: 'info' | 'ok' | 'error') => void;
   /** Redessine la liste de gauche (arbre / résultats). */
   rerenderSide: () => void;
 }
@@ -110,7 +110,7 @@ async function startIndex(full = false): Promise<void> {
     renderPanel();
     sem.status = await d.hub.semanticIndex(d.getBase(), full);
   } catch (err: any) {
-    d.toast(`Indexation : ${String(err?.message ?? err).replace(/^Error invoking remote method '[^']+': (Error: )?/, '')}`);
+    d.toast(`Indexation : ${String(err?.message ?? err).replace(/^Error invoking remote method '[^']+': (Error: )?/, '')}`, 'error');
     await refreshStatus();
     return;
   }
@@ -197,7 +197,7 @@ function optionsBox(st: SemanticStatus): HTMLElement {
       sem.status = await sem.deps!.hub.setSemanticOptions({ model: select.value });
       sem.hits = [];
     } catch (err: any) {
-      sem.deps!.toast(String(err?.message ?? err));
+      sem.deps!.toast(String(err?.message ?? err), 'error');
     }
     renderPanel();
     sem.deps!.rerenderSide();
@@ -207,7 +207,7 @@ function optionsBox(st: SemanticStatus): HTMLElement {
     try {
       sem.status = await sem.deps!.hub.setSemanticOptions({ semanticContext: ctx.checked });
     } catch (err: any) {
-      sem.deps!.toast(String(err?.message ?? err));
+      sem.deps!.toast(String(err?.message ?? err), 'error');
     }
   });
   return el(

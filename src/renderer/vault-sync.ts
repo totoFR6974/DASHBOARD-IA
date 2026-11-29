@@ -7,7 +7,7 @@ import { icon } from './icons';
 
 export interface VaultSyncDeps {
   hub: HubApi;
-  toast: (msg: string) => void;
+  toast: (msg: string, kind?: 'info' | 'ok' | 'error') => void;
   /** Ouvre une note d'une base dans l'onglet Connaissances. */
   openNoteIn: (baseId: string, path: string) => void;
 }
@@ -310,7 +310,7 @@ function conflictItem(c: SyncConflictInfo): HTMLElement {
           class: 'btn ghost small',
           title: 'Ouvre les deux fichiers avec l’application par défaut, pour les comparer',
           onclick: () => {
-            for (const p of [c.originalAbs, c.abs]) if (p) void d.hub.openPath(p).catch((err: any) => d.toast(cleanErr(err)));
+            for (const p of [c.originalAbs, c.abs]) if (p) void d.hub.openPath(p).catch((err: any) => d.toast(cleanErr(err), 'error'));
           },
         },
         c.originalAbs ? '↗ Ouvrir la paire' : '↗ Ouvrir',

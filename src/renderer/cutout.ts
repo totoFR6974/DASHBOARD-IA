@@ -7,7 +7,7 @@ import { icon } from './icons';
 
 interface CutoutDeps {
   hub: HubApi;
-  toast(message: string): void;
+  toast(message: string, kind?: 'info' | 'ok' | 'error'): void;
   /** Agents (pour le réglage « fond transparent » de l'Illustrateur). */
   getRoles(): AgentRole[];
   /** Ids des IA d'images (ComfyUI…). */
@@ -191,7 +191,7 @@ export function cutoutButton(path: string): HTMLButtonElement {
       await ensureReady(!smoke, undefined, btn); // proposition de téléchargement ici (pas pendant l'appel au hub)
       await deps.hub.cutoutImage(path);
     } catch (err: any) {
-      if (!/annulé/.test(err?.message ?? '')) deps.toast(`Détourage impossible : ${err?.message ?? err}`);
+      if (!/annulé/.test(err?.message ?? '')) deps.toast(`Détourage impossible : ${err?.message ?? err}`, 'error');
       btn.disabled = false;
       btn.replaceChildren(icon('scissors', 13), ' Détourer');
     } finally {
@@ -242,7 +242,7 @@ export async function renderCutoutSettings(box: HTMLElement): Promise<void> {
         await deps.hub.setRoleTransparent(role.id, cb.checked);
       } catch (err: any) {
         cb.checked = !cb.checked;
-        deps.toast(err?.message ?? String(err));
+        deps.toast(err?.message ?? String(err), 'error');
       }
     };
     lab.append(cb, document.createTextNode(` ${role.name} : toujours détourer ses images (fond transparent, original conservé)`));

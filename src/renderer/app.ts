@@ -1,5 +1,6 @@
 // Interface du hub : discussions, IA web, liste des tâches, réglages.
 import { initOnboarding, isOnboardingOpen, openOnboarding } from './onboarding';
+import { confirmDialog, toast } from './dialogs';
 import { attachSlashMenu, type SlashMenu } from './slash-menu';
 
 /** Autocomplétion des commandes de Claude Code (créée avec la saisie). */
@@ -375,6 +376,7 @@ function providerInfo(id: string): ProviderInfo | undefined {
 }
 
 function providerName(id: string): string {
+  if (id === 'hub') return 'Hub'; // réponses des commandes du hub (/agents, /aide, /notes)
   return providerInfo(id)?.name ?? id;
 }
 
@@ -399,10 +401,6 @@ function participantsOf(conv: Conversation): Participant[] {
 
 function runningTasksFor(convId: string): Task[] {
   return [...state.tasks.values()].filter((t) => t.conversationId === convId && (t.status === 'running' || t.status === 'queued'));
-}
-
-function toast(message: string): void {
-  alert(message);
 }
 
 /** URL d'affichage d'une image locale (protocole hub-file servi par le process principal). */
@@ -809,7 +807,7 @@ async function addFolderFlow(): Promise<WorkFolder | null> {
   try {
     return await hub.addFolder(path);
   } catch (err: any) {
-    toast(err.message ?? String(err));
+    toast(err.message ?? String(err), 'error');
     return null;
   }
 }
@@ -837,7 +835,9 @@ function renderFolderMenu(menu: HTMLElement): void {
               title: 'Retirer ce raccourci (les discussions ne sont pas supprimées)',
               onclick: (e: Event) => {
                 e.stopPropagation();
-                if (confirm(`Retirer le dossier « ${name} » de la liste ?\nLes discussions qui l’utilisent sont conservées.`)) void hub.removeFolder(id);
+                void confirmDialog(`Retirer le dossier « ${name} » de la liste ?\nLes discussions qui l’utilisent sont conservées.`, { okLabel: 'Retirer' }).then((ok) => {
+                  if (ok) void hub.removeFolder(id);
+                });
               },
             },
             '✕',
@@ -900,7 +900,7 @@ function folderSelect(conv: Conversation): HTMLElement {
       next = f?.path ?? null;
     }
     const hasSession = Object.keys(conv.providerSessions ?? {}).length > 0;
-    if (!next || normPath(next) === normPath(conv.cwd) || (hasSession && !confirm('Changer de dossier redémarre la session de Claude dans cette discussion (il ne se souviendra plus des échanges précédents). Continuer ?'))) {
+    if (!next || normPath(next) === normPath(conv.cwd) || (hasSession && !(await confirmDialog('Changer de dossier redémarre la session de Claude dans cette discussion (il ne se souviendra plus des échanges précédents). Continuer ?', { okLabel: 'Continuer' })))) {
       sel.value = conv.cwd;
       return;
     }
@@ -1257,8 +1257,8 @@ function openConvMenu(e: MouseEvent, id: string): void {
   const n = convs.length;
   const allPinned = convs.every((c) => c.pinned);
   const archiveView = convUi.archived;
-  const pin = () => void hub.updateConversations(ids, { pinned: !allPinned }).catch((err: any) => toast(err.message ?? String(err)));
-  const archive = () => void hub.updateConversations(ids, { archived: !archiveView }).catch((err: any) => toast(err.message ?? String(err)));
+  const pin = () => void hub.updateConversations(ids, { pinned: !allPinned }).catch((err: any) => toast(err.message ?? String(err), 'error'));
+  const archive = () => void hub.updateConversations(ids, { archived: !archiveView }).catch((err: any) => toast(err.message ?? String(err), 'error'));
   const items: (Node | null)[] =
     n === 1
       ? [
@@ -1280,12 +1280,12 @@ function openConvMenu(e: MouseEvent, id: string): void {
   showCtxMenu(e.clientX, e.clientY, items);
 }
 
-function deleteConvs(ids: string[]): void {
+async function deleteConvs(ids: string[]): Promise<void> {
   if (!ids.length) return;
   const one = ids.length === 1 ? state.conversations.find((c) => c.id === ids[0]) : undefined;
-  if (!confirm(one ? `Supprimer la discussion « ${one.title} » ?` : `Supprimer ces ${ids.length} discussions ? (définitif)`)) return;
+  if (!(await confirmDialog(one ? `Supprimer la discussion « ${one.title} » ?` : `Supprimer ces ${ids.length} discussions ? (définitif)`, { okLabel: 'Supprimer', danger: true }))) return;
   convUi.sel.clear();
-  void hub.deleteConversations(ids).catch((err: any) => toast(err.message ?? String(err)));
+  void hub.deleteConversations(ids).catch((err: any) => toast(err.message ?? String(err), 'error'));
 }
 
 // --- Renommer dans la liste ---
@@ -1304,7 +1304,7 @@ function renameInput(c: Conversation): HTMLInputElement {
     if (convUi.renaming !== c.id) return;
     convUi.renaming = null;
     const next = input.value.trim();
-    if (save && next && next !== c.title) void hub.updateConversation(c.id, { title: next }).catch((err: any) => toast(err.message ?? String(err)));
+    if (save && next && next !== c.title) void hub.updateConversation(c.id, { title: next }).catch((err: any) => toast(err.message ?? String(err), 'error'));
     renderConvList();
   };
   input.addEventListener('keydown', (e) => {
@@ -1336,7 +1336,7 @@ function dropConvs(beforeId: string | null, pinned: boolean): void {
   const ids = convUi.drag;
   endConvDrag();
   if (!ids?.length || (beforeId && ids.includes(beforeId))) return;
-  void hub.moveConversations(ids, beforeId, pinned).catch((err: any) => toast(err.message ?? String(err)));
+  void hub.moveConversations(ids, beforeId, pinned).catch((err: any) => toast(err.message ?? String(err), 'error'));
 }
 
 /** Rend un élément de la liste « cible de dépôt » d'une section (titre ou zone vide) : dépôt en tête ou en fin. */
@@ -1408,7 +1408,7 @@ function bindConvListKeys(): void {
       startRename(ids[0]);
     } else if (e.key === 'Delete' && ids.length) {
       e.preventDefault();
-      deleteConvs(ids);
+      void deleteConvs(ids);
     } else if (e.key === 'Escape' && convUi.sel.size) {
       convUi.sel.clear();
       renderConvList();
@@ -1473,7 +1473,7 @@ async function newConversation(): Promise<void> {
     if (!state.conversations.some((c) => c.id === conv.id)) state.conversations.unshift(conv);
     selectConversation(conv.id);
   } catch (err: any) {
-    toast(err.message ?? String(err));
+    toast(err.message ?? String(err), 'error');
   }
 }
 
@@ -1607,7 +1607,7 @@ function convHeaderMenu(conv: Conversation, title: HTMLElement, agent: HTMLEleme
   const obsidian = item('gem', obsidianInstalled ? 'Ouvrir dans Obsidian' : 'Obsidian', 'obsidian', () =>
     void hub
       .openInObsidian(conv.knowledgeNote ?? '', conv.knowledgeNote ? (conv.knowledgeNoteBase ?? conv.knowledgeBaseId) : conv.knowledgeBaseId)
-      .catch((err: any) => toast(err.message ?? String(err))),
+      .catch((err: any) => toast(err.message ?? String(err), 'error')),
   );
   if (!obsidianInstalled) obsidian.title = 'Obsidian non installé : ouvre le dossier';
   return h(
@@ -1629,7 +1629,9 @@ function convHeaderMenu(conv: Conversation, title: HTMLElement, agent: HTMLEleme
     item('robot', 'Renommer l’agent', 'agent', () => edit(agent)),
     h('div', { class: 'conv-menu-sep' }),
     item('trash', 'Supprimer la discussion', 'delete', () => {
-      if (confirm(`Supprimer la discussion « ${conv.title} » ?`)) void hub.deleteConversation(conv.id);
+      void confirmDialog(`Supprimer la discussion « ${conv.title} » ?`, { okLabel: 'Supprimer', danger: true }).then((ok) => {
+        if (ok) void hub.deleteConversation(conv.id);
+      });
     }, 'danger'),
   );
 }
@@ -1642,12 +1644,12 @@ async function continueInTerminal(conv: Conversation): Promise<void> {
   } catch (err: any) {
     const msg = String(err?.message ?? err);
     if (/AGENTS_EN_COURS/.test(msg)) {
-      if (!confirm('Des agents Claude travaillent encore en arrière-plan dans cette discussion : continuer dans un terminal les arrêtera. Continuer quand même ?')) return;
+      if (!(await confirmDialog('Des agents Claude travaillent encore en arrière-plan dans cette discussion : continuer dans un terminal les arrêtera. Continuer quand même ?', { okLabel: 'Continuer quand même', danger: true }))) return;
       try {
         await hub.continueClaudeInTerminal(conv.id, true);
         toast('Session Claude ouverte dans un terminal.');
       } catch (e: any) {
-        toast(e?.message ?? String(e));
+        toast(e?.message ?? String(e), 'error');
       }
       return;
     }
@@ -1765,7 +1767,7 @@ function delegationList(t: Task | undefined): HTMLElement[] {
 
 function replyHead(providerId?: string, model?: string): HTMLElement | null {
   if (!providerId) return null;
-  return h('div', { class: 'reply-head' }, providerTag(providerId), h('span', { class: 'muted' }, modelLabel(model)));
+  return h('div', { class: 'reply-head' }, providerTag(providerId), providerId === 'hub' ? null : h('span', { class: 'muted' }, modelLabel(model)));
 }
 
 interface Turn {
@@ -2021,7 +2023,7 @@ async function setParticipants(conv: Conversation, next: Participant[]): Promise
   try {
     await hub.updateConversation(conv.id, { participants: next });
   } catch (err: any) {
-    toast(err.message ?? String(err));
+    toast(err.message ?? String(err), 'error');
     renderAiMenu(); // remet les cases dans leur état réel
   }
 }
@@ -2132,9 +2134,9 @@ function renderUpdateBanner(): void {
   const later = h('button', { type: 'button', class: 'btn ghost small', onclick: () => ((updateUi.dismissed = key), renderUpdateBanner()) }, 'Plus tard');
   const parts: (HTMLElement | null)[] = [h('span', { class: 'update-ico' }, s.status === 'ready' ? '✓' : '↑')];
   const mac = s.mode === 'mac';
-  const install = () => void hub.installUpdateNow().catch((e: any) => toast(e.message ?? String(e)));
+  const install = () => void hub.installUpdateNow().catch((e: any) => toast(e.message ?? String(e), 'error'));
   const manual = (label = 'Télécharger') =>
-    h('button', { type: 'button', class: 'btn primary small', title: 'Ouvre le fichier de la nouvelle version dans le navigateur', onclick: () => s.url && void hub.openExternal(s.url).catch((e: any) => toast(e.message ?? String(e))) }, label);
+    h('button', { type: 'button', class: 'btn primary small', title: 'Ouvre le fichier de la nouvelle version dans le navigateur', onclick: () => s.url && void hub.openExternal(s.url).catch((e: any) => toast(e.message ?? String(e), 'error')) }, label);
   if (s.status === 'downloading') {
     const verifying = mac && s.step === 'verify';
     parts.push(
@@ -2155,7 +2157,7 @@ function renderUpdateBanner(): void {
   } else if (s.status === 'ready') {
     parts.push(
       h('span', { class: 'update-text' }, `Mise à jour ${s.version} téléchargée : installation…`),
-      h('button', { type: 'button', class: 'btn primary small', onclick: () => void hub.installUpdateNow().catch((e: any) => toast(e.message ?? String(e))) }, 'Installer maintenant'),
+      h('button', { type: 'button', class: 'btn primary small', onclick: () => void hub.installUpdateNow().catch((e: any) => toast(e.message ?? String(e), 'error')) }, 'Installer maintenant'),
       notesBtn,
     );
   } else if (mac) {
@@ -2185,11 +2187,11 @@ function renderUpdateBanner(): void {
               type: 'button',
               class: 'btn primary small',
               title: 'Télécharge la mise à jour, puis ferme et relance l’application sur la nouvelle version',
-              onclick: () => void hub.installUpdateNow().catch((e: any) => toast(e.message ?? String(e))),
+              onclick: () => void hub.installUpdateNow().catch((e: any) => toast(e.message ?? String(e), 'error')),
             },
             'Télécharger et installer',
           )
-        : h('button', { type: 'button', class: 'btn primary small', onclick: () => s.url && void hub.openExternal(s.url).catch((e: any) => toast(e.message ?? String(e))) }, 'Télécharger'),
+        : h('button', { type: 'button', class: 'btn primary small', onclick: () => s.url && void hub.openExternal(s.url).catch((e: any) => toast(e.message ?? String(e), 'error')) }, 'Télécharger'),
       notesBtn,
       later,
     );
@@ -2397,7 +2399,7 @@ function renderPermissionStrip(conv: Conversation | undefined): void {
   strip.classList.toggle('hidden', !list.length);
   if (!list.length) return strip.replaceChildren();
   const answer = (p: PermissionRequest, d: PermissionDecision) => {
-    hub.answerPermission(p.id, d).catch((err: any) => toast(err?.message ?? String(err)));
+    hub.answerPermission(p.id, d).catch((err: any) => toast(err?.message ?? String(err), 'error'));
   };
   strip.replaceChildren(
     ...list.map((p) =>
@@ -2441,7 +2443,7 @@ function renderQueueStrip(conv: Conversation | undefined, running: boolean): voi
   const queue = conv?.queue ?? [];
   strip.classList.toggle('hidden', !queue.length);
   if (!conv || !queue.length) return strip.replaceChildren();
-  const fail = (err: any) => toast(err?.message ?? String(err));
+  const fail = (err: any) => toast(err?.message ?? String(err), 'error');
   const preview = (q: QueuedMessage) => {
     const t = q.text.replace(/\s+/g, ' ').trim();
     return t.length > 140 ? `${t.slice(0, 140)}…` : t || '(pièce jointe)';
@@ -2570,7 +2572,7 @@ async function sendPrompt(): Promise<void> {
   } catch (err: any) {
     input.value = text;
     restorePending(conv.id, images);
-    toast(err.message ?? String(err));
+    toast(err.message ?? String(err), 'error');
   }
 }
 
@@ -2824,7 +2826,7 @@ function renderNewWorkflow(): void {
       state.wfTemplateId = '';
       selectRun(run.id);
     } catch (err: any) {
-      toast(err.message ?? String(err));
+      toast(err.message ?? String(err), 'error');
       btn.disabled = false;
     }
   };
@@ -2906,7 +2908,9 @@ function runHeader(run: WorkflowRun, goalOpen: boolean): HTMLElement {
               class: 'btn danger small',
               id: 'wf-cancel-run',
               onclick: () => {
-                if (confirm('Annuler ce workflow ? Les étapes en cours seront arrêtées.')) void hub.cancelWorkflow(run.id);
+                void confirmDialog('Annuler ce workflow ? Les étapes en cours seront arrêtées.', { okLabel: 'Annuler le workflow', cancelLabel: 'Non', danger: true }).then((ok) => {
+                  if (ok) void hub.cancelWorkflow(run.id);
+                });
               },
             },
             'Annuler',
@@ -2918,7 +2922,9 @@ function runHeader(run: WorkflowRun, goalOpen: boolean): HTMLElement {
           class: 'btn ghost small',
           title: 'Supprimer le workflow',
           onclick: () => {
-            if (confirm(`Supprimer le workflow « ${run.title || run.goal.slice(0, 40)} » ?`)) void hub.deleteWorkflow(run.id);
+            void confirmDialog(`Supprimer le workflow « ${run.title || run.goal.slice(0, 40)} » ?`, { okLabel: 'Supprimer', danger: true }).then((ok) => {
+              if (ok) void hub.deleteWorkflow(run.id);
+            });
           },
         },
         icon('trash'),
@@ -3006,7 +3012,7 @@ function renderTemplateForm(run: WorkflowRun): void {
       document.getElementById('wf-save-tpl')?.classList.remove('active');
       toast(`Modèle « ${tpl.name} » enregistré. Retrouve-le dans « + Nouveau workflow » → « Partir d’un modèle ».`);
     } catch (err: any) {
-      toast(err.message ?? String(err));
+      toast(err.message ?? String(err), 'error');
       save.disabled = false;
     }
   };
@@ -3063,7 +3069,7 @@ function renderReview(run: WorkflowRun): HTMLElement {
       upsertRun(updated);
       renderWorkflows();
     } catch (err: any) {
-      toast(err.message ?? String(err));
+      toast(err.message ?? String(err), 'error');
       approve.disabled = false;
     }
   });
@@ -3081,7 +3087,9 @@ function renderReview(run: WorkflowRun): HTMLElement {
         {
           class: 'btn ghost',
           onclick: () => {
-            if (confirm('Annuler ce workflow ?')) void hub.cancelWorkflow(run.id);
+            void confirmDialog('Annuler ce workflow ?', { okLabel: 'Annuler le workflow', cancelLabel: 'Non', danger: true }).then((ok) => {
+              if (ok) void hub.cancelWorkflow(run.id);
+            });
           },
         },
         'Annuler',
@@ -3273,7 +3281,7 @@ function renderStepDetail(run: WorkflowRun, force: boolean): void {
           {
             class: 'btn primary small',
             id: 'wf-retry',
-            onclick: () => void hub.retryStep(run.id, s.id).catch((err: any) => toast(err.message ?? String(err))),
+            onclick: () => void hub.retryStep(run.id, s.id).catch((err: any) => toast(err.message ?? String(err), 'error')),
           },
           '↻ Réessayer cette étape',
         )
@@ -3327,7 +3335,7 @@ function manualPanel(run: WorkflowRun, s: WorkflowStep): HTMLElement {
       await hub.submitManualStep(run.id, s.id, text);
       state.manualDrafts.delete(key);
     } catch (err: any) {
-      toast(err.message ?? String(err));
+      toast(err.message ?? String(err), 'error');
       submit.disabled = false;
     }
   });
@@ -3876,7 +3884,7 @@ function obsidianBtn(path?: string): HTMLElement {
       class: 'btn small',
       id: 'kn-obsidian',
       title: installed ? (path ? 'Ouvrir cette note dans Obsidian' : 'Ouvrir la base dans Obsidian') : 'Obsidian non installé : ouvre le dossier',
-      onclick: () => void hub.openInObsidian(path ?? '', state.kn.base).catch((err: any) => toast(err.message ?? String(err))),
+      onclick: () => void hub.openInObsidian(path ?? '', state.kn.base).catch((err: any) => toast(err.message ?? String(err), 'error')),
     },
     installed ? iconText('gem', 'Ouvrir dans Obsidian') : iconText('gem', 'Obsidian'),
   );
@@ -3914,7 +3922,7 @@ function convBaseSelect(conv: Conversation, withNote = true): HTMLElement {
     try {
       await hub.setConversationKnowledgeBase(conv.id, sel.value);
     } catch (err: any) {
-      toast(err.message ?? String(err));
+      toast(err.message ?? String(err), 'error');
     }
   });
   const wrap = h('span', { class: 'conv-base' }, iconSelect('books', sel));
@@ -4122,7 +4130,7 @@ async function flushNote(): Promise<void> {
     state.kn.savedAt = Date.now();
   } catch (err: any) {
     state.kn.dirty = true;
-    toast(`Note non enregistrée : ${err.message ?? String(err)}`);
+    toast(`Note non enregistrée : ${err.message ?? String(err)}`, 'error');
   }
   updateKnStatus();
 }
@@ -4133,7 +4141,7 @@ async function openNote(path: string): Promise<void> {
   try {
     content = await hub.readNote(path, state.kn.base);
   } catch (err: any) {
-    toast(err.message ?? String(err));
+    toast(err.message ?? String(err), 'error');
     return;
   }
   state.kn.current = path;
@@ -4154,7 +4162,7 @@ async function openWikiLink(name: string): Promise<void> {
     (x) => (x.title || '').toLowerCase() === n || noteTitle(x.path).toLowerCase() === n || x.path.toLowerCase().replace(/\.md$/i, '') === n,
   );
   if (found) return openNote(found.path);
-  if (confirm(`La note « ${name} » n’existe pas encore. La créer ?`)) await createNote(name);
+  if (await confirmDialog(`La note « ${name} » n’existe pas encore. La créer ?`, { okLabel: 'Créer' })) await createNote(name);
 }
 
 function openNewNoteRow(): void {
@@ -4198,7 +4206,7 @@ async function createNote(name: string): Promise<void> {
       ed.setSelectionRange(ed.value.length, ed.value.length);
     }
   } catch (err: any) {
-    toast(err.message ?? String(err));
+    toast(err.message ?? String(err), 'error');
   }
 }
 
@@ -4222,7 +4230,7 @@ async function renameNote(next: string): Promise<void> {
     state.kn.current = note.path;
     await renderKnowledge(true);
   } catch (err: any) {
-    toast(err.message ?? String(err));
+    toast(err.message ?? String(err), 'error');
     renderKnowledgeMain();
   }
 }
@@ -4230,13 +4238,13 @@ async function renameNote(next: string): Promise<void> {
 async function deleteCurrentNote(): Promise<void> {
   const path = state.kn.current;
   if (!path) return;
-  if (!confirm(`Mettre « ${noteTitle(path)} » à la corbeille ?\nElle reste récupérable dans le dossier .corbeille de la base.`)) return;
+  if (!(await confirmDialog(`Mettre « ${noteTitle(path)} » à la corbeille ?\nElle reste récupérable dans le dossier .corbeille de la base.`, { okLabel: 'Mettre à la corbeille', danger: true }))) return;
   clearTimeout(knSaveTimer);
   state.kn.dirty = false;
   try {
     await hub.deleteNote(path, state.kn.base);
   } catch (err: any) {
-    toast(err.message ?? String(err));
+    toast(err.message ?? String(err), 'error');
     return;
   }
   state.kn.current = null;
@@ -4356,7 +4364,7 @@ function comfyDirBlock(s: ImageEngineStatus): HTMLElement {
       state.image = await hub.setComfyuiDir(dir);
       renderImageCard();
     } catch (err: any) {
-      toast(err.message ?? String(err));
+      toast(err.message ?? String(err), 'error');
     }
   };
   const pick = async () => {
@@ -4412,8 +4420,8 @@ function imageModelList(s: ImageEngineStatus): HTMLElement {
         h(
           'div',
           { class: 'row', style: 'justify-content:flex-start' },
-          !m.installed && !s.installing ? h('button', { type: 'button', class: 'btn primary small img-model-install', onclick: () => installImageModel(m.id) }, partial ? 'Reprendre l’installation' : 'Installer') : null,
-          m.installed && !active ? h('button', { type: 'button', class: 'btn small', onclick: () => void hub.setImageModel(m.id).catch((err: any) => toast(err.message ?? String(err))) }, 'Utiliser') : null,
+          !m.installed && !s.installing ? h('button', { type: 'button', class: 'btn primary small img-model-install', onclick: () => void installImageModel(m.id) }, partial ? 'Reprendre l’installation' : 'Installer') : null,
+          m.installed && !active ? h('button', { type: 'button', class: 'btn small', onclick: () => void hub.setImageModel(m.id).catch((err: any) => toast(err.message ?? String(err), 'error')) }, 'Utiliser') : null,
           m.installed && !s.installing
             ? h(
                 'button',
@@ -4421,9 +4429,9 @@ function imageModelList(s: ImageEngineStatus): HTMLElement {
                   type: 'button',
                   class: 'btn ghost small',
                   onclick: () => {
-                    if (confirm(`Supprimer le modèle « ${m.name} » (${fmtGb(m.sizeBytes)}) ?\nSeuls ses fichiers dans ComfyUI/models sont effacés ; tu pourras le réinstaller.`)) {
-                      void hub.deleteImageModel(m.id).catch((err: any) => toast(err.message ?? String(err)));
-                    }
+                    void confirmDialog(`Supprimer le modèle « ${m.name} » (${fmtGb(m.sizeBytes)}) ?\nSeuls ses fichiers dans ComfyUI/models sont effacés ; tu pourras le réinstaller.`, { okLabel: 'Supprimer', danger: true }).then((ok) => {
+                      if (ok) void hub.deleteImageModel(m.id).catch((err: any) => toast(err.message ?? String(err), 'error'));
+                    });
                   },
                 },
                 'Supprimer',
@@ -4435,7 +4443,7 @@ function imageModelList(s: ImageEngineStatus): HTMLElement {
   );
 }
 
-function installImageModel(id: string): void {
+async function installImageModel(id: string): Promise<void> {
   const s = state.image;
   const m = s?.imageModels?.find((x) => x.id === id);
   if (!s || !m) return;
@@ -4444,8 +4452,8 @@ function installImageModel(id: string): void {
   const comfy = !s.installed && !s.models.length && !s.imageModels?.some((x) => x.installed) ? s.plannedDownloads.find((d) => /ComfyUI portable/i.test(d.name)) : undefined;
   const list = [...(comfy ? [`• ${comfy.name} (${fmtGb(comfy.sizeBytes)})`] : []), ...missing.map((f) => `• ${f.name} (${fmtGb(f.sizeBytes)})`)].join('\n');
   const free = s.freeBytes !== undefined ? `\nEspace libre : ${fmtGb(s.freeBytes)}` : '';
-  if (!confirm(`Installer « ${m.name} » ?\nLicence : ${m.license}\n\nFichiers à télécharger :\n${list}\n\nTotal : ${fmtGb(total + (comfy?.sizeBytes ?? 0))}${free}\n\nUn téléchargement interrompu reprendra là où il s'est arrêté.`)) return;
-  hub.installImageModel(id).catch((err: any) => toast(err.message ?? String(err)));
+  if (!(await confirmDialog(`Installer « ${m.name} » ?\nLicence : ${m.license}\n\nFichiers à télécharger :\n${list}\n\nTotal : ${fmtGb(total + (comfy?.sizeBytes ?? 0))}${free}\n\nUn téléchargement interrompu reprendra là où il s'est arrêté.`, { okLabel: 'Installer' }))) return;
+  hub.installImageModel(id).catch((err: any) => toast(err.message ?? String(err), 'error'));
 }
 
 // ---------- Réglages ----------
@@ -4462,7 +4470,7 @@ async function renderClaudeAccess(): Promise<void> {
     try {
       await hub.saveClaudeAccess(allowed, dirs);
     } catch (err: any) {
-      toast(err.message ?? String(err));
+      toast(err.message ?? String(err), 'error');
     }
     void renderClaudeAccess();
   };
@@ -4646,7 +4654,7 @@ function renderProvidersDetail(): void {
               class: 'btn primary small',
               type: 'button',
               'data-provider-login': p.id,
-              onclick: () => void hub.providerLogin(p.id).catch((err: any) => toast(err?.message ?? String(err))),
+              onclick: () => void hub.providerLogin(p.id).catch((err: any) => toast(err?.message ?? String(err), 'error')),
             },
             'Se connecter',
           ),
@@ -5057,7 +5065,7 @@ function renderLimitsMenu(): void {
             try {
               usageUi.limits = await hub.refreshLimits('claude');
             } catch (err: any) {
-              toast(`Impossible de relever les limites : ${err.message ?? err}`);
+              toast(`Impossible de relever les limites : ${err.message ?? err}`, 'error');
             } finally {
               usageUi.refreshing = false;
               renderLimitsPill();
@@ -5341,18 +5349,18 @@ async function ccArchiveAction(kind: 'archive' | 'unarchive' | 'delete', ids: st
     const msg = `Supprimer ${n > 1 ? `les ${n} copies archivées` : 'la copie archivée'} dans le hub ?${
       lost ? `\n\nAttention : ${lost} session(s) n'existent plus que dans cette copie (original supprimé par Claude Code) : elles seront perdues définitivement, avec leur historique de consommation.` : "\n\nLes originaux dans Claude Code ne sont pas touchés."
     }`;
-    if (!confirm(msg)) return;
+    if (!(await confirmDialog(msg, { okLabel: 'Supprimer', danger: true }))) return;
   }
   cc.busy = true;
   renderClaudeList();
   try {
     const res =
       kind === 'archive' ? await hub.archiveClaudeSessions(ids) : kind === 'unarchive' ? await hub.unarchiveClaudeSessions(ids) : await hub.deleteClaudeArchive(ids);
-    if (res.errors.length) toast(`${res.done} traitée(s). Problèmes :\n${res.errors.join('\n')}`);
+    if (res.errors.length) toast(`${res.done} traitée(s). Problèmes :\n${res.errors.join('\n')}`, 'error');
     for (const id of ids) cc.checked.delete(id);
     cc.sessions = await hub.listClaudeSessions();
   } catch (err: any) {
-    toast(err.message ?? String(err));
+    toast(err.message ?? String(err), 'error');
   } finally {
     cc.busy = false;
     if (state.view === 'claude') {
@@ -5382,7 +5390,7 @@ async function loadClaudeUsage(refresh: boolean, quiet = false): Promise<void> {
   try {
     cc.usage = await hub.claudeLogUsage(refresh);
   } catch (err: any) {
-    toast(`Lecture des journaux Claude Code impossible : ${err.message ?? err}`);
+    toast(`Lecture des journaux Claude Code impossible : ${err.message ?? err}`, 'error');
   } finally {
     cc.loading = false;
     if (state.view === 'stats') renderStats();
@@ -5602,7 +5610,7 @@ async function loadClaudeSessions(): Promise<void> {
     cc.sessions = await hub.listClaudeSessions();
     cc.sessionsLoaded = true;
   } catch (err: any) {
-    toast(`Lecture des sessions Claude Code impossible : ${err.message ?? err}`);
+    toast(`Lecture des sessions Claude Code impossible : ${err.message ?? err}`, 'error');
   } finally {
     cc.sessionsLoading = false;
     if (state.view === 'claude') renderClaudeList();
@@ -5618,7 +5626,7 @@ async function openClaudeSession(id: string): Promise<void> {
     const r = await hub.readClaudeSession(id);
     if (cc.selected === id) cc.reading = r;
   } catch (err: any) {
-    toast(err.message ?? String(err));
+    toast(err.message ?? String(err), 'error');
   }
   if (cc.selected === id) renderClaudeReader();
 }
@@ -5683,9 +5691,9 @@ function renderClaudeList(): void {
           title: 'Masque les sessions lancées par le hub lui-même (origine « SDK / hub »)',
           disabled: cc.busy,
           onclick: () => {
-            if (confirm(`Archiver les ${hubSessions.length} sessions lancées par le hub (origine « SDK / hub ») ?\nElles seront masquées de la liste et copiées dans le hub. Rien ne change dans Claude Code.`)) {
-              void ccArchiveAction('archive', hubSessions.map((s) => s.id));
-            }
+            void confirmDialog(`Archiver les ${hubSessions.length} sessions lancées par le hub (origine « SDK / hub ») ?\nElles seront masquées de la liste et copiées dans le hub. Rien ne change dans Claude Code.`, { okLabel: 'Archiver' }).then((ok) => {
+              if (ok) void ccArchiveAction('archive', hubSessions.map((s) => s.id));
+            });
           },
         },
         iconText('archive', `Archiver les sessions du hub (${hubSessions.length})`),
@@ -5793,7 +5801,7 @@ function renderClaudeReader(): void {
           const conv = await hub.continueClaudeSession(s.id, mode);
           await showConversation(conv);
         } catch (err: any) {
-          toast(err.message ?? String(err));
+          toast(err.message ?? String(err), 'error');
         }
       };
       const missing = 'Impossible : Claude Code a supprimé l’original de cette session, `claude --resume` ne la retrouve plus. Elle reste lisible ici.';
@@ -6148,7 +6156,7 @@ function bindUi(): void {
   $('bg-toggle').addEventListener('click', () => {
     const conv = activeConv();
     if (!conv) return;
-    hub.updateConversation(conv.id, { transparentBg: !conv.transparentBg }).catch((err: any) => toast(err.message ?? String(err)));
+    hub.updateConversation(conv.id, { transparentBg: !conv.transparentBg }).catch((err: any) => toast(err.message ?? String(err), 'error'));
   });
   attachMic($<HTMLButtonElement>('mic-btn'), () => ($<HTMLTextAreaElement>('prompt').disabled ? null : $<HTMLTextAreaElement>('prompt')));
   // Chevron à côté du micro : réglages de la dictée (Réglages › Modules › Dictée vocale, options dépliées).
@@ -6257,7 +6265,7 @@ function bindUi(): void {
   $('kn-toggle').addEventListener('click', () => {
     const conv = activeConv();
     if (!conv) return;
-    hub.updateConversation(conv.id, { useKnowledge: !conv.useKnowledge }).catch((err: any) => toast(err.message ?? String(err)));
+    hub.updateConversation(conv.id, { useKnowledge: !conv.useKnowledge }).catch((err: any) => toast(err.message ?? String(err), 'error'));
   });
 
   // Connaissances
@@ -6276,13 +6284,13 @@ function bindUi(): void {
     hub,
     getBase: () => state.kn.base,
     openNote: (path) => void openNote(path),
-    toast: (msg) => toast(msg),
+    toast,
     rerenderSide: () => renderKnowledgeSide(),
   });
-  initVaultSync({ hub, toast: (msg) => toast(msg), openNoteIn: (baseId, path) => void openNoteIn(baseId, path) });
+  initVaultSync({ hub, toast, openNoteIn: (baseId, path) => void openNoteIn(baseId, path) });
   initLinkedVaults({
     hub,
-    toast: (msg) => toast(msg),
+    toast,
     changed: async (selectId) => {
       await loadKnowledgeBases();
       if (selectId && state.view === 'knowledge') state.kn.base = selectId;
@@ -6310,7 +6318,7 @@ function bindUi(): void {
     initMobileSettings(hub, toast);
     initRemoteSettings(hub, toast);
   }
-  initOllamaUpdate({ hub, toast: (msg) => toast(msg) });
+  initOllamaUpdate({ hub, toast });
   initOllamaCatalog({ hub });
   $('ollama-add-model').addEventListener('click', () => openOllamaCatalog());
   $('kn-new-btn').addEventListener('click', () => openNewNoteRow());
@@ -6346,7 +6354,7 @@ function bindUi(): void {
   bindFilter('tf-status', 'status');
   bindFilter('tf-group', 'group');
   $('tf-clear').addEventListener('click', async () => {
-    if (!confirm('Supprimer de la liste toutes les tâches terminées, en erreur ou annulées ?')) return;
+    if (!(await confirmDialog('Supprimer de la liste toutes les tâches terminées, en erreur ou annulées ?', { okLabel: 'Supprimer', danger: true }))) return;
     await hub.clearFinishedTasks();
     state.tasks = new Map((await hub.listTasks()).map((t) => [t.id, t]));
     state.selectedTaskId = null;
@@ -6372,7 +6380,7 @@ function bindUi(): void {
       state.roles = res.roles;
       state.plannerRoleId = res.plannerRoleId;
     } catch (err: any) {
-      toast(err.message ?? String(err));
+      toast(err.message ?? String(err), 'error');
       return;
     }
     $('settings-status').textContent = 'Enregistré ✔';

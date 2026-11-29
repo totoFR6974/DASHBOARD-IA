@@ -5,10 +5,11 @@
 // - Réglages : liste des coffres liés (renommer, autoriser l'écriture, localiser, retirer).
 // Le dossier d'un coffre lié reste à sa place : retirer un coffre ne supprime jamais ses fichiers (c'est écrit dans la confirmation).
 import type { HubApi, KnowledgeBaseInfo, KnowledgeInfo, LinkedVaultCheck } from '../shared/types';
+import { confirmDialog, promptDialog } from './dialogs';
 
 export interface LinkedVaultsDeps {
   hub: HubApi;
-  toast: (msg: string) => void;
+  toast: (msg: string, kind?: 'info' | 'ok' | 'error') => void;
   /** Le hub a changé de coffres liés : recharge les listes ; `selectId` = base à afficher ensuite dans Connaissances. */
   changed: (selectId?: string) => void | Promise<void>;
   /** Affiche le coffre dans l'onglet Connaissances. */
@@ -113,7 +114,7 @@ export async function addLinkedVaultFlow(): Promise<void> {
       try {
         check = await d.hub.checkLinkedVault(path);
       } catch (err) {
-        d.toast(cleanErr(err));
+        d.toast(cleanErr(err), 'error');
         return;
       }
       const res = await confirmModal(check, async (name) => {
@@ -240,16 +241,17 @@ async function locate(b: KnowledgeBaseInfo): Promise<void> {
     await d.hub.relocateLinkedVault(b.id, path);
     await d.changed(b.id);
   } catch (err) {
-    d.toast(cleanErr(err));
+    d.toast(cleanErr(err), 'error');
   }
 }
 
 async function removeVault(b: KnowledgeBaseInfo): Promise<void> {
   const d = deps!;
-  const ok = confirm(
+  const ok = await confirmDialog(
     `Retirer le coffre « ${b.name} » du hub ?\n\n` +
       `Le hub l’oublie : son réglage et son index de recherche par le sens sont supprimés, et les discussions qui l’utilisaient reprennent la base par défaut.\n\n` +
       `Tes fichiers ne sont JAMAIS touchés : le dossier (${b.dir}) et toutes ses notes restent exactement où ils sont.`,
+    { okLabel: 'Retirer' },
   );
   if (!ok) return;
   try {
@@ -257,17 +259,18 @@ async function removeVault(b: KnowledgeBaseInfo): Promise<void> {
     d.baseGone(b.id);
     await d.changed();
   } catch (err) {
-    d.toast(cleanErr(err));
+    d.toast(cleanErr(err), 'error');
   }
 }
 
 async function setWritable(b: KnowledgeBaseInfo, writable: boolean): Promise<boolean> {
   const d = deps!;
   if (writable) {
-    const ok = confirm(
+    const ok = await confirmDialog(
       `Autoriser le hub à écrire dans « ${b.name} » ?\n\n` +
         `Le hub pourra créer, modifier et mettre à la corbeille (.corbeille) des notes dans ce dossier, y écrire la note de chaque discussion liée.\n\nAucun autre fichier n’est ajouté (ni identité de base, ni note d’accueil).\n\n` +
         `Ce sont tes vraies notes : fais une sauvegarde du dossier avant si elles comptent. Tu peux repasser en lecture seule à tout moment.`,
+      { okLabel: 'Autoriser l’écriture' },
     );
     if (!ok) return false;
   }
@@ -276,20 +279,20 @@ async function setWritable(b: KnowledgeBaseInfo, writable: boolean): Promise<boo
     await d.changed();
     return true;
   } catch (err) {
-    d.toast(cleanErr(err));
+    d.toast(cleanErr(err), 'error');
     return false;
   }
 }
 
 async function rename(b: KnowledgeBaseInfo): Promise<void> {
   const d = deps!;
-  const next = prompt('Nouveau nom du coffre dans le hub :', b.name);
+  const next = await promptDialog('Nouveau nom du coffre dans le hub :', b.name, { okLabel: 'Renommer' });
   if (next === null || !next.trim() || next.trim() === b.name) return;
   try {
     await d.hub.renameLinkedVault(b.id, next);
     await d.changed();
   } catch (err) {
-    d.toast(cleanErr(err));
+    d.toast(cleanErr(err), 'error');
   }
 }
 

@@ -9,10 +9,11 @@
 // L'état vient du registre du hub (src/main/modules.ts) ; toutes les progressions arrivent par l'événement 'module'.
 import type { HubApi, ModuleEnv, ModuleId, ModuleInfo } from '../shared/types';
 import { icon, ICON_NAMES, type IconName } from './icons';
+import { confirmDialog } from './dialogs';
 
 export interface ModulesDeps {
   hub: HubApi;
-  toast(message: string): void;
+  toast(message: string, kind?: 'info' | 'ok' | 'error'): void;
   /** Affiche l'onglet Réglages. */
   openSettings(): void;
 }
@@ -163,7 +164,7 @@ export async function ensureModule(id: ModuleId, opts: { anchor?: HTMLElement | 
   try {
     m = await deps.hub.moduleInfo(id, opts.variant);
   } catch (err) {
-    deps.toast(cleanErr(err));
+    deps.toast(cleanErr(err), 'error');
     return false;
   }
   if (m.state === 'installed') return true;
@@ -274,7 +275,7 @@ function openOffer(m: ModuleInfo, opts: { anchor?: HTMLElement | null; variant?:
         el(
           'div',
           { class: 'mod-offer-actions' },
-          cur.link ? el('button', { type: 'button', class: 'btn ghost small', onclick: () => void deps.hub.openExternal(cur.link!.url).catch((e: any) => deps.toast(cleanErr(e))) }, `${cur.link.label} ↗`) : null,
+          cur.link ? el('button', { type: 'button', class: 'btn ghost small', onclick: () => void deps.hub.openExternal(cur.link!.url).catch((e: any) => deps.toast(cleanErr(e), 'error')) }, `${cur.link.label} ↗`) : null,
           el('button', { type: 'button', class: 'btn primary small', id: 'mod-offer-ok', onclick: () => closeOffer(false) }, 'Compris'),
         ),
       );
@@ -362,7 +363,7 @@ export function moduleButton(id: ModuleId, opts: { label?: string; variant?: str
               const done = await deps.hub.installModule(id, opts.variant);
               if (done.state === 'installed') opts.onInstalled?.();
             } catch (err) {
-              if (!/annul/i.test(cleanErr(err))) deps.toast(cleanErr(err));
+              if (!/annul/i.test(cleanErr(err))) deps.toast(cleanErr(err), 'error');
             }
             busy = false;
             draw(cache.get(id));
@@ -455,22 +456,22 @@ async function installFromCard(m: ModuleInfo): Promise<void> {
   // Gros téléchargements (plusieurs Go, ou installeur d'appli) : confirmation avec la taille.
   if (m.downloadBytes >= GB || m.variant === 'comfy-desktop') {
     const what = m.variant === 'comfy-desktop' ? 'ComfyUI Desktop (appli officielle de Comfy Org, signature vérifiée, installée dans Applications)' : `${m.name} (${m.variantLabel ?? ''})`;
-    if (!confirm(`Installer ${what} ?\n\nÀ télécharger : ${sizeText(m)}\nLicence : ${m.license}\n\nTu peux annuler à tout moment.`)) return;
+    if (!(await confirmDialog(`Installer ${what} ?\n\nÀ télécharger : ${sizeText(m)}\nLicence : ${m.license}\n\nTu peux annuler à tout moment.`, { okLabel: 'Installer' }))) return;
   }
   try {
     await deps.hub.installModule(m.id);
   } catch (err) {
-    if (!/annul/i.test(cleanErr(err))) deps.toast(cleanErr(err));
+    if (!/annul/i.test(cleanErr(err))) deps.toast(cleanErr(err), 'error');
   }
 }
 
 async function removeFromCard(m: ModuleInfo): Promise<void> {
   const extra = m.id === 'images' ? '\nSeuls les modèles d’image sont effacés (ComfyUI lui-même reste en place).' : '';
-  if (!confirm(`Supprimer ${m.name} (${fmtSize(m.diskBytes)}) de ce PC ?${extra}\nTu pourras le réinstaller depuis cette carte.`)) return;
+  if (!(await confirmDialog(`Supprimer ${m.name} (${fmtSize(m.diskBytes)}) de ce PC ?${extra}\nTu pourras le réinstaller depuis cette carte.`, { okLabel: 'Supprimer', danger: true }))) return;
   try {
     await deps.hub.removeModule(m.id);
   } catch (err) {
-    deps.toast(cleanErr(err));
+    deps.toast(cleanErr(err), 'error');
   }
 }
 
@@ -498,8 +499,8 @@ function patchCard(m: ModuleInfo): void {
   }
   if (m.state === 'installing') actions.push(el('button', { type: 'button', class: 'btn danger small mod-cancel', onclick: () => void deps.hub.cancelModule(m.id) }, 'Annuler'));
   if (m.state === 'installed' && m.canRemove) actions.push(el('button', { type: 'button', class: 'btn ghost small mod-remove', onclick: () => void removeFromCard(m) }, 'Supprimer'));
-  if (m.recheck || m.state === 'unavailable') actions.push(el('button', { type: 'button', class: 'btn ghost small mod-recheck', onclick: () => void refreshModules().catch((e) => deps.toast(cleanErr(e))) }, '↻ Revérifier'));
-  if (m.link) actions.push(el('button', { type: 'button', class: 'btn ghost small', onclick: () => void deps.hub.openExternal(m.link!.url).catch((e: any) => deps.toast(cleanErr(e))) }, `${m.link.label} ↗`));
+  if (m.recheck || m.state === 'unavailable') actions.push(el('button', { type: 'button', class: 'btn ghost small mod-recheck', onclick: () => void refreshModules().catch((e) => deps.toast(cleanErr(e), 'error')) }, '↻ Revérifier'));
+  if (m.link) actions.push(el('button', { type: 'button', class: 'btn ghost small', onclick: () => void deps.hub.openExternal(m.link!.url).catch((e: any) => deps.toast(cleanErr(e), 'error')) }, `${m.link.label} ↗`));
   const parts: (HTMLElement | null)[] = [
     el(
       'div',
@@ -577,11 +578,11 @@ async function renderSemanticOptions(box: HTMLElement): Promise<void> {
       await deps.hub.setSemanticOptions({ model: select.value });
       await refreshModules();
     } catch (err) {
-      deps.toast(cleanErr(err));
+      deps.toast(cleanErr(err), 'error');
     }
   });
   const ctx = el('input', { type: 'checkbox', checked: !!st.semanticContext });
-  ctx.addEventListener('change', () => void deps.hub.setSemanticOptions({ semanticContext: ctx.checked }).catch((e) => deps.toast(cleanErr(e))));
+  ctx.addEventListener('change', () => void deps.hub.setSemanticOptions({ semanticContext: ctx.checked }).catch((e) => deps.toast(cleanErr(e), 'error')));
   box.replaceChildren(
     el('label', {}, 'Modèle d’embeddings ', select),
     el('label', { class: 'check' }, ctx, ' Discussions avec une IA locale : passages trouvés par le sens plutôt que par mots-clés'),

@@ -12,6 +12,7 @@ import { join } from 'node:path';
 import type { BrowserWindow } from 'electron';
 import type { Conversation } from '../shared/types';
 import type { Hub } from './hub';
+import { dialogHook } from './smoke-ui';
 import type { MobileServer } from './mobile-server';
 import { RemoteConnection, RemoteVersionError, type RemoteHubs } from './remote-hubs';
 import type { RemoteWindow } from './remote-window';
@@ -60,9 +61,8 @@ export async function smokeRemote(win: BrowserWindow, outDir: string, shot: (nam
   h.emit({ type: 'conversation', conversation: conv });
 
   // ---------- 1. Réglages : accès à distance + « Autoriser un autre hub » ----------
+  await js(dialogHook(true));
   await js(`(async () => {
-    window.confirm = () => true;
-    window.alert = (m) => console.log('alert', m);
     document.querySelector('.tabs button[data-view="settings"]')?.click();
     await new Promise((r) => setTimeout(r, 600));
   })()`);
@@ -130,7 +130,7 @@ export async function smokeRemote(win: BrowserWindow, outDir: string, shot: (nam
   if (!rw) throw new Error('Fenêtre de pilotage absente');
   const rjs = (code: string) => rw.webContents.executeJavaScript(code, true);
   check(await until(() => rjs(`document.body.classList.contains('remote-mode') && !!document.querySelector('[data-remote-banner]')`), 10000), 'Mode pilotage : bandeau affiché');
-  await rjs(`window.alert = (m) => console.log('alert', m); window.confirm = () => true; true`);
+  await rjs(dialogHook(true));
   check(rw.win.getTitle().includes('(à distance)'), `Titre de la fenêtre : « ${rw.win.getTitle()} »`);
   check(await until(() => rjs(`[...document.querySelectorAll('.conv-item')].some((n) => n.textContent.includes('Discussion du PC'))`), 10000), 'Discussions du hub distant listées');
   check(await rjs(`getComputedStyle(document.querySelector('.tabs button[data-view="web"]')).display === 'none' && !document.getElementById('mobile-settings')`), 'Sites web et accès à distance masqués');

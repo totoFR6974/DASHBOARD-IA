@@ -3,6 +3,7 @@
 // Aucun champ n'a d'attribut name : rien n'entre dans le formulaire des réglages.
 import type { WebPanelState, WebPanelsApi } from '../shared/types';
 import { icon } from './icons';
+import { confirmDialog } from './dialogs';
 
 /** Fieldset créé une fois, juste après « Panneaux web — micro » (ou « Dictée vocale »). */
 function box(): HTMLElement {
@@ -37,22 +38,23 @@ const busy = new Set<string>();
  * « Se déconnecter » d'un panneau web, après confirmation. Utilisé par les Réglages et par la barre du panneau.
  * Le choix du micro est un réglage du hub (pas une donnée du site) : il est conservé, et on le dit.
  */
-export async function webLogout(web: WebPanelsApi, p: Pick<WebPanelState, 'id' | 'name'>, toast: (msg: string) => void): Promise<boolean> {
+export async function webLogout(web: WebPanelsApi, p: Pick<WebPanelState, 'id' | 'name'>, toast: (msg: string, kind?: 'info' | 'ok' | 'error') => void): Promise<boolean> {
   if (busy.has(p.id)) return false;
   const google = p.id === 'gemini' ? '\n\nTon navigateur habituel n’est pas concerné : si tu y es connecté à Google, tu le restes.' : '';
-  const ok = confirm(
+  const ok = await confirmDialog(
     `Se déconnecter de ${p.name} ?\n\n` +
       `Le hub oubliera ce compte (cookies et données du site). Tu pourras te reconnecter avec un autre compte.\n\n` +
       `Ton choix pour le micro de ${p.name} est conservé (Réglages › Panneaux web — micro).${google}`,
+    { okLabel: 'Se déconnecter', danger: true },
   );
   if (!ok) return false;
   busy.add(p.id);
   try {
-    // Pas de message de réussite (toast = boîte bloquante) : la pastille grise et la page de connexion suffisent.
+    // Pas de message de réussite : la pastille grise et la page de connexion suffisent.
     await web.action(p.id, 'logout');
     return true;
   } catch (err: any) {
-    toast(err?.message ?? String(err));
+    toast(err?.message ?? String(err), 'error');
     return false;
   } finally {
     busy.delete(p.id);
@@ -60,7 +62,7 @@ export async function webLogout(web: WebPanelsApi, p: Pick<WebPanelState, 'id' |
 }
 
 /** Une ligne par panneau : état de connexion (d'après les cookies) et bouton « Se déconnecter ». */
-export function renderWebAccountSettings(web: WebPanelsApi, panels: WebPanelState[], toast: (msg: string) => void): void {
+export function renderWebAccountSettings(web: WebPanelsApi, panels: WebPanelState[], toast: (msg: string, kind?: 'info' | 'ok' | 'error') => void): void {
   const body = box();
   const list = el('div');
   list.style.display = 'grid';
