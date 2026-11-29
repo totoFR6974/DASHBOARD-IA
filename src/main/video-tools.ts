@@ -7,14 +7,15 @@
 //  - ffmpeg : builds statiques de la release « b6.1.1 » du dépôt eugeneware/ffmpeg-static (ffmpeg 6.1.1, un seul
 //    fichier compressé par plateforme), empreintes SHA-256 publiées par GitHub pour chaque fichier de la release.
 // Sans Electron (testable hors de l'appli).
-import { createWriteStream, existsSync, mkdirSync, readdirSync, renameSync, rmSync, statSync, chmodSync, createReadStream } from 'node:fs';
+import { spawn, spawnSync } from 'node:child_process';
+import { accessSync, constants, createWriteStream, existsSync, mkdirSync, readdirSync, renameSync, rmSync, statSync, chmodSync, createReadStream } from 'node:fs';
 import { createHash } from 'node:crypto';
-import { dirname, join, resolve, sep } from 'node:path';
+import { dirname, join, posix, resolve, sep, win32 } from 'node:path';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { createGunzip } from 'node:zlib';
 import type { ModuleProgress } from '../shared/types';
-import { exeName, IS_MAC, macToolDirs, mergePath, pathDelimiter } from './platform';
+import { exeName, macToolDirs, mergePath, pathDelimiter } from './platform';
 
 export type ToolName = 'yt-dlp' | 'ffmpeg';
 
@@ -93,16 +94,84 @@ export interface VideoToolsStatus {
   error?: string;
 }
 
-/** Chemin d'un exécutable dans un PATH (Windows : ';' et .exe ; macOS : + dossiers habituels de Homebrew). */
-export function findExecutable(base: string, pathEnv: string = process.env.PATH ?? '', platform: NodeJS.Platform = process.platform, exists: (p: string) => boolean = existsSync): string | null {
-  const merged = mergePath([pathEnv, ...(platform === 'darwin' ? macToolDirs() : [])], platform);
+/** Fichier ordinaire (pas un dossier) et, hors Windows, exécutable : sinon un « ffmpeg » non exécutable du PATH ferait échouer le spawn. */
+function isRunnableFile(p: string): boolean {
+  try {
+    if (!statSync(p).isFile()) return false;
+    if (process.platform !== 'win32') accessSync(p, constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Chemin d'un exécutable dans un PATH (Windows : ';' et .exe ; macOS : + dossiers habituels de Homebrew et de
+ * ~/.local/bin, car une appli lancée depuis le Finder n'a pas le PATH du Terminal). Les chemins sont construits avec
+ * la syntaxe de la plateforme visée (testable depuis Windows).
+ */
+export function findExecutable(base: string, pathEnv: string = process.env.PATH ?? '', platform: NodeJS.Platform = process.platform, exists: (p: string) => boolean = isRunnableFile, home?: string): string | null {
+  const merged = mergePath([pathEnv, ...(platform === 'darwin' ? macToolDirs(home) : [])], platform);
   const name = exeName(base, platform);
+  const joinFor = platform === 'win32' ? win32.join : posix.join;
   for (const dir of merged.split(pathDelimiter(platform))) {
     if (!dir) continue;
-    const p = join(dir, name);
+    const p = joinFor(dir, name);
     if (exists(p)) return p;
   }
   return null;
+}
+
+/**
+ * Après téléchargement : droits d'exécution (755) et, sur macOS, retrait de l'attribut de quarantaine Gatekeeper.
+ * Un fichier écrit par l'appli elle-même via Node n'a normalement PAS cet attribut (seuls les navigateurs, AirDrop,
+ * Mail… le posent) ; le retrait est donc une simple précaution, sans effet ni erreur si l'attribut est absent
+ * (xattr sort alors en erreur : ignorée). Aucune erreur ici ne bloque l'installation.
+ */
+export function finalizeBinary(
+  file: string,
+  platform: NodeJS.Platform = process.platform,
+  deps: { chmod?: (p: string, mode: number) => void; xattr?: (args: string[]) => void } = {},
+): void {
+  if (platform === 'win32') return;
+  (deps.chmod ?? chmodSync)(file, 0o755);
+  if (platform !== 'darwin') return;
+  try {
+    (deps.xattr ?? ((args) => void spawnSync('/usr/bin/xattr', args, { stdio: 'ignore', timeout: 10_000 })))(['-d', 'com.apple.quarantine', file]);
+  } catch {
+    /* xattr absent ou attribut absent : rien à retirer */
+  }
+}
+
+/**
+ * Lance le programme installé avec son option de version : détecte tout de suite un binaire qui ne démarre pas
+ * (mauvaise architecture, signature refusée par macOS : processus tué par un signal, droits). Un délai dépassé
+ * (premier lancement lent de yt-dlp, antivirus) n'est PAS une erreur.
+ */
+export async function checkRuns(file: string, tool: ToolName, platform: NodeJS.Platform = process.platform, timeoutMs = 60_000): Promise<void> {
+  const args = tool === 'ffmpeg' ? ['-hide_banner', '-version'] : ['--version'];
+  await new Promise<void>((done, fail) => {
+    let child: ReturnType<typeof spawn>;
+    try {
+      child = spawn(file, args, { windowsHide: true, stdio: 'ignore' });
+    } catch (err: any) {
+      return fail(new Error(`${tool} ne se lance pas : ${err?.message ?? err}`));
+    }
+    const timer = setTimeout(() => {
+      child.kill();
+      done();
+    }, timeoutMs);
+    child.on('error', (err) => {
+      clearTimeout(timer);
+      fail(new Error(`${tool} ne se lance pas : ${err.message}`));
+    });
+    child.on('close', (code, signal) => {
+      clearTimeout(timer);
+      if (code === 0) return done();
+      const mac = platform === 'darwin' ? ' macOS a peut-être refusé ce programme (signature ou quarantaine) : réinstalle-le avec Homebrew (brew install yt-dlp ffmpeg), il sera alors utilisé à la place.' : '';
+      fail(new Error(`${tool} s'est arrêté dès le lancement (${signal ?? `code ${code}`}).${mac}`));
+    });
+  });
 }
 
 export class VideoTools {
@@ -127,7 +196,21 @@ export class VideoTools {
     // Priorité au programme déjà présent sur le PC ; sinon celui que le hub a téléchargé.
     const onPath = this.find(tool);
     if (onPath) return { path: onPath, source: 'path' };
-    if (existsSync(own) && statSync(own).size > 0) return { path: own, source: 'hub' };
+    if (existsSync(own) && statSync(own).size > 0) {
+      // Fichier restauré d'une sauvegarde ou d'une archive : le bit d'exécution a pu se perdre (macOS / Linux).
+      if (process.platform !== 'win32') {
+        try {
+          accessSync(own, constants.X_OK);
+        } catch {
+          try {
+            chmodSync(own, 0o755);
+          } catch {
+            /* dossier en lecture seule : le lancement échouera avec un message clair */
+          }
+        }
+      }
+      return { path: own, source: 'hub' };
+    }
     return { path: null, source: null };
   }
 
@@ -245,7 +328,13 @@ export class VideoTools {
       } else {
         renameSync(part, dest);
       }
-      if (process.platform !== 'win32') chmodSync(dest, 0o755);
+      finalizeBinary(dest);
+      try {
+        await checkRuns(dest, tool);
+      } catch (err) {
+        rmSync(dest, { force: true }); // un programme qui ne se lance pas ne doit pas rester « installé »
+        throw err;
+      }
       onBytes(received);
     } catch (err) {
       rmSync(part, { force: true });
@@ -272,8 +361,16 @@ export class VideoTools {
   }
 }
 
-/** Environnement des processus lancés : le dossier de ffmpeg en tête du PATH (yt-dlp en a besoin pour certaines étapes). */
-export function toolEnv(tools: VideoTools): NodeJS.ProcessEnv {
+/**
+ * Environnement des processus lancés : le dossier de ffmpeg en tête du PATH (yt-dlp en a besoin pour certaines
+ * étapes), puis le PATH actuel, puis (macOS) les dossiers habituels de Homebrew : yt-dlp y cherche aussi ffprobe.
+ */
+export function toolEnv(tools: Pick<VideoTools, 'ffmpegDir'>, platform: NodeJS.Platform = process.platform, env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
   const dir = tools.ffmpegDir();
-  return { ...process.env, PATH: mergePath([dir, process.env.PATH, ...(IS_MAC ? macToolDirs() : [])]), PYTHONIOENCODING: 'utf-8' };
+  const out: NodeJS.ProcessEnv = { ...env, PYTHONIOENCODING: 'utf-8' };
+  // Windows : la variable s'appelle « Path » (copie d'process.env = objet ordinaire, sensible à la casse) : on remplace
+  // CETTE clé plutôt que d'en ajouter une seconde « PATH » dont l'ordre d'application serait indéterminé.
+  const key = Object.keys(out).find((k) => k.toUpperCase() === 'PATH') ?? 'PATH';
+  out[key] = mergePath([dir, out[key], ...(platform === 'darwin' ? macToolDirs() : [])], platform);
+  return out;
 }

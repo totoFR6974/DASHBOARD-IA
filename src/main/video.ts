@@ -1604,12 +1604,17 @@ export class WhisperBridge {
         signal.removeEventListener('abort', onAbort);
         this.pending.delete(id);
       };
+      // Annulation / délai : l'interface est prévenue (données vides) pour arrêter le moteur Whisper au lieu de le laisser
+      // finir le morceau (plusieurs minutes sur un processeur) en retardant toutes les transcriptions suivantes.
+      const cancelRemote = () => this.send(id, new Uint8Array(0));
       const timer = setTimeout(() => {
         finish();
+        cancelRemote();
         rej(new Error('La transcription locale n’a pas répondu à temps (l’interface du hub est-elle ouverte ?).'));
       }, timeoutMs);
       const onAbort = () => {
         finish();
+        cancelRemote();
         rej(new Error('Analyse annulée'));
       };
       signal.addEventListener('abort', onAbort, { once: true });

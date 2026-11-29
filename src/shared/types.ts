@@ -1124,7 +1124,7 @@ export type HubEvent =
   | { type: 'cutout'; status: CutoutStatus }
   /** Le hub demande à l'interface de détourer une image (octets fournis) ; réponse par cutoutDone(id, …). */
   | { type: 'cutoutRequest'; id: string; path: string; data: Uint8Array }
-  /** Le hub demande à l'interface de transcrire un morceau d'audio (PCM 16 bits, 16 kHz, mono) avec Whisper ; réponse par transcribeDone(id, …). */
+  /** Le hub demande à l'interface de transcrire un morceau d'audio (PCM 16 bits, 16 kHz, mono) avec Whisper ; réponse par transcribeDone(id, …). `data` VIDE = annulation de la demande `id` (analyse annulée ou délai dépassé : le moteur doit s'arrêter). */
   | { type: 'transcribeRequest'; id: string; data: Uint8Array; language: VoiceLanguage }
   /** Modules complémentaires : état / progression d'un module (même événement pour tous). */
   | { type: 'module'; module: ModuleInfo }

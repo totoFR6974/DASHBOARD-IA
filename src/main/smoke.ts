@@ -12,6 +12,7 @@ import { smokeViewer } from './smoke-viewer';
 import { smokeIcons } from './smoke-icons';
 import { smokeModules } from './smoke-modules';
 import { smokeFakeClaude } from './smoke-fakeclaude';
+import { smokeVideoWhisper } from './smoke-videowhisper';
 import { smokeAppearance } from './smoke-appearance';
 import { smokeOllamaUpdate } from './smoke-ollama-update';
 import { smokeVaultSync } from './smoke-vaultsync';
@@ -634,6 +635,7 @@ export async function runSmoke(win: BrowserWindow, outDir: string, getWeb: () =>
   if (only === 'viewer') return smokeViewer(win, outDir, shot, js);
   if (only === 'icons') return smokeIcons(win, outDir, shot, js);
   if (only === 'fakeclaude') return smokeFakeClaude(win, outDir, shot, js);
+  if (only === 'videowhisper') return smokeVideoWhisper(win, outDir, js);
   if (only === 'voice') {
     // Dictée vocale sans micro : HUB_VOICE_WAV = WAV de test (synthèse vocale Windows). Même pipeline que le micro.
     const wav = process.env.HUB_VOICE_WAV ? readFileSync(process.env.HUB_VOICE_WAV).toString('base64') : '';

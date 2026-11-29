@@ -158,20 +158,50 @@ async function ensureInstalledModel(): Promise<void> {
  * Transcrit un morceau d'audio demandé par le hub (PCM 16 bits, 16 kHz, mono) : segments horodatés depuis 0.
  * Les demandes passent l'une après l'autre (un seul moteur Whisper).
  */
-export function transcribeForHub(pcm: Uint8Array, language: VoiceLanguage): Promise<TranscribeSegment[]> {
+export function transcribeForHub(id: string, pcm: Uint8Array, language: VoiceLanguage): Promise<TranscribeSegment[]> {
   const run = async (): Promise<TranscribeSegment[]> => {
-    await ensureInstalledModel();
-    const samples = Math.floor(pcm.byteLength / 2);
-    const dv = new DataView(pcm.buffer, pcm.byteOffset, samples * 2);
-    const audio = new Float32Array(samples);
-    for (let i = 0; i < samples; i++) audio[i] = dv.getInt16(i * 2, true) / 32768;
-    const r = await call({ type: 'transcribe', audio, language, timestamps: true }, [audio.buffer]);
-    const segments: TranscribeSegment[] = Array.isArray(r.segments) ? r.segments : [];
-    return segments.map((s) => ({ ...s, text: cleanText(String(s.text ?? '')) })).filter((s) => s.text);
+    if (hubCancelled.delete(id)) throw new Error('Analyse annulée'); // annulée pendant qu'elle attendait son tour
+    hubRunning = id;
+    try {
+      await ensureInstalledModel();
+      const samples = Math.floor(pcm.byteLength / 2);
+      const dv = new DataView(pcm.buffer, pcm.byteOffset, samples * 2);
+      const audio = new Float32Array(samples);
+      for (let i = 0; i < samples; i++) audio[i] = dv.getInt16(i * 2, true) / 32768;
+      const r = await call({ type: 'transcribe', audio, language, timestamps: true }, [audio.buffer]);
+      const segments: TranscribeSegment[] = Array.isArray(r.segments) ? r.segments : [];
+      return segments.map((s) => ({ ...s, text: cleanText(String(s.text ?? '')) })).filter((s) => s.text);
+    } finally {
+      if (hubRunning === id) hubRunning = null;
+      hubCancelled.delete(id);
+    }
   };
   const next = hubQueue.then(run, run);
   hubQueue = next.catch(() => undefined);
   return next;
+}
+
+/** Demande du hub en cours de traitement / en attente (pour l'annuler). */
+let hubRunning: string | null = null;
+const hubCancelled = new Set<string>();
+
+/**
+ * Annulation d'une demande du hub (analyse annulée ou délai dépassé). Une demande en attente est simplement sautée.
+ * Une demande en cours ne peut pas être interrompue de l'intérieur (Whisper n'a pas de point d'arrêt) : on arrête le
+ * worker, puis le modèle est rechargé à la demande suivante (quelques secondes) — bien plus court que d'attendre la fin
+ * du morceau annulé (jusqu'à plusieurs minutes sur un processeur).
+ */
+export function cancelHubTranscription(id: string): void {
+  if (hubRunning === id) {
+    worker?.terminate();
+    worker = null;
+    loaded = null;
+    for (const p of pending.values()) p.reject(new Error('Analyse annulée'));
+    pending.clear();
+    return;
+  }
+  if (hubCancelled.size > 50) hubCancelled.clear();
+  hubCancelled.add(id);
 }
 
 /** Retire les « hallucinations » classiques de Whisper sur le silence. */

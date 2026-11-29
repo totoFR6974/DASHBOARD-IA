@@ -165,3 +165,20 @@ Cas où l'installation automatique est refusée (bouton « Télécharger » manu
 - [ ] Fermer le hub du PC : le bandeau passe en orange « Connexion perdue, reconnexion… » ; rouvrir le hub du PC : la fenêtre se recharge toute seule
 - [ ] Versions différentes (mettre à jour un seul des deux hubs) : « Ouvrir » refuse avec le message « Versions différentes : ce hub est en …, « PC » en … »
 - [ ] « Retirer » sur le Mac : la fenêtre se ferme, et côté PC l’appareil disparaît de la liste
+
+## 19. Module Vidéo (yt-dlp, ffmpeg, Whisper)
+
+Les outils sont installés par le hub dans `~/Library/Application Support/Hub IA/data/tools/video` (ou repris s'ils sont déjà sur le Mac, Homebrew compris).
+
+- [ ] Réglages › Vidéo › installer les outils : « yt-dlp » et « ffmpeg » passent au vert, sans fenêtre de Gatekeeper ni « développeur non identifié »
+- [ ] Terminal : `ls -l ~/Library/Application\ Support/Hub\ IA/data/tools/video` → les deux fichiers sont exécutables (`-rwxr-xr-x`)
+- [ ] `xattr ~/Library/Application\ Support/Hub\ IA/data/tools/video/*` → pas de `com.apple.quarantine`
+- [ ] `file ~/Library/Application\ Support/Hub\ IA/data/tools/video/ffmpeg` → `Mach-O 64-bit executable arm64` ; `yt-dlp` → `Mach-O universal binary`
+- [ ] `codesign -dv ~/Library/Application\ Support/Hub\ IA/data/tools/video/ffmpeg 2>&1 | head -3` : signature ad hoc ou absente, sans erreur de lancement
+- [ ] Avec Homebrew (`brew install ffmpeg yt-dlp`), hub lancé depuis le Finder (pas depuis le Terminal) : le hub reprend ces outils (chemin `/opt/homebrew/bin/…`)
+- [ ] Analyser une vidéo YouTube avec sous-titres : fiche écrite, images clés présentes
+- [ ] Analyser un fichier vidéo local sans sous-titres, au nom accentué (ex. `Vidéo été.mp4`) : transcription Whisper, la progression avance, la fiche est écrite
+- [ ] Même chose avec un fichier de plus de 5 min : progression « 1 sur 2 », « 2 sur 2 », horodatages cohérents à la jonction de 5:00
+- [ ] Annuler en cours de conversion puis en plein morceau Whisper : Moniteur d'activité › aucun `ffmpeg` ni `yt-dlp` qui traîne, une nouvelle analyse démarre normalement
+- [ ] Noter la durée de Whisper (WebGPU ou WASM selon la machine) pour une vidéo de 1 min 30
+- [ ] YouTube : si yt-dlp réclame un moteur JavaScript (avertissement), le noter

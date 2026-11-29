@@ -31,6 +31,7 @@ import { ClaudeLogs } from './claude-logs';
 import { OBSIDIAN_WINGET_ARGS, obsidianStatus, registerVaults } from './obsidian';
 import { testVideo as runVideoChecks } from './selftest-video';
 import { testModelTools } from './selftest-models';
+import { testVideoTools } from './selftest-video-tools';
 
 const dir = mkdtempSync(join(tmpdir(), 'hub-ia-test-'));
 const dataDir = join(dir, 'data');
@@ -263,7 +264,10 @@ async function main(): Promise<void> {
   if (process.env.SELFTEST_ONLY === 'imagefix') return testImageFix();
   if (process.env.SELFTEST_ONLY === 'ollamanet') return testOllamaTransport();
   // SELFTEST_ONLY=video : module Vidéo hors ligne (sous-titres, horodatages, images clés, cache, MCP ; ni réseau ni IA).
-  if (process.env.SELFTEST_ONLY === 'video') return runVideoChecks(check);
+  if (process.env.SELFTEST_ONLY === 'video') {
+    await runVideoChecks(check);
+    return testVideoTools(check);
+  }
   // SELFTEST_ONLY=modeltools : outils MCP lister_modeles et lancer_workflow (faux Ollama, images simulées ; aucun appel d'IA).
   if (process.env.SELFTEST_ONLY === 'modeltools') return testModelTools(check);
   // Migration
@@ -279,6 +283,7 @@ async function main(): Promise<void> {
   await testClaudeLogs();
   await testClaudeArchive();
   await runVideoChecks(check);
+  await testVideoTools(check);
   testKnowledgeBasics();
   await testSetup();
   await testOllamaCatalog();
