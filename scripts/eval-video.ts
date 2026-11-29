@@ -9,7 +9,8 @@
 //   EVAL_SYNTH_MODEL    modèle de la passe 2 (défaut : celui de la passe 1)
 //   EVAL_VISION_MODEL   modèle vision (défaut : qwen3-vl:8b-instruct ; « none » = pas d'images)
 //   EVAL_THINK=1        réflexion activée pour la passe 2
-//   EVAL_NOTES_DIR      dossier de notes .md de TEST : active la section « Pour ton projet » (recherche par mots-clés)
+//   EVAL_SPLIT=1        passe 2 en deux appels (a : actions et prudence ; b : réponse et 5 lignes)
+//   EVAL_NOTES_DIR     dossier de notes .md de TEST : active la section « Pour ton projet » (recherche par mots-clés)
 //   EVAL_TOOLS_DIR      dossier des outils (yt-dlp, ffmpeg) ; défaut : <APPDATA>/Hub IA/tools/video (lecture seule)
 //   OLLAMA_URL          défaut http://127.0.0.1:11434
 //   EVAL_OUT            fichier où copier la fiche obtenue
@@ -18,6 +19,7 @@ import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync } from '
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { VideoAnalyzer, type VideoHost, type VideoProgress } from '../src/main/video';
+import { comparisonsIn, startsWithInfinitive } from '../src/main/video-checks';
 import type { NoteHit } from '../src/main/video-facts';
 import { VideoTools } from '../src/main/video-tools';
 
@@ -35,6 +37,7 @@ const synthModel = process.env.EVAL_SYNTH_MODEL || factsModel;
 const visionEnv = process.env.EVAL_VISION_MODEL || 'qwen3-vl:8b-instruct';
 const images = visionEnv !== 'none';
 const think = process.env.EVAL_THINK === '1';
+const split = process.env.EVAL_SPLIT === '1';
 const appData = process.env.APPDATA || join(homedir(), 'AppData', 'Roaming');
 const toolsDir = process.env.EVAL_TOOLS_DIR || join(appData, 'Hub IA', 'tools', 'video');
 
@@ -69,13 +72,49 @@ const checks: [string, (t: string) => boolean][] = [
   ['2. Réglages pub (Plays, 8 crédits/jour, ~2 %, 0,008–0,015, 263 R$, ×2)', (t) => [/plays/i, /8 cr[ée]dits?/i, /(2\s?%|2,0|≈\s?2)/, /0[.,]008/, /263/, /(×\s?2|x\s?2|doubl)/i].filter((r) => r.test(t)).length >= 5],
   ['3. Une partie compte si le joueur reste ≥ 5 min après le clic', (t) => /5\s?min/i.test(t) && /(clic|click)/i.test(t) && /(reste|rester|stay|session|partie|play)/i.test(t)],
   ['4. Bugs au lancement tuent la rétention : pas de pub avant correction', (t) => /bug/i.test(t) && /r[ée]tention/i.test(t) && /pub|ads?\b|publicit/i.test(t)],
-  ['5. Les 6 indicateurs (15,2 min ; 8,85 % ; 0,61 % ; 2,68 % ; 46,1)', (t) => [/15[.,]2/, /8[.,]85/, /0[.,]61/, /2[.,]68/, /46[.,]1/].filter((r) => r.test(t)).length >= 4],
+  ['5. Les 6 indicateurs (29,6 min ; 17,44 % ; 3,25 % ; 3,41 % ; 134,1 ; 0,81 %)', (t) => [/29[.,]6/, /17[.,]44/, /3[.,]25/, /3[.,]41/, /134[.,]1/, /0[.,]81/].filter((r) => r.test(t)).length >= 5],
   ['6. Stand « suivre la prochaine mise à jour » (joueurs ×3, page d’accueil)', (t) => /(suivre|follow|notification)/i.test(t) && /(×\s?3|x\s?3|3\s?fois|triple|tripl)/i.test(t)],
   ['7. Mises à jour : « admin abuse », pic 15,3K, YouTubeurs, 1/semaine, week-end', (t) => /admin abuse/i.test(t) && /15[.,]3\s?k/i.test(t) && /(youtub|influen)/i.test(t)],
   ['8. Coûts et revenus (36K, 50–100K, 2M Creator Rewards, 13,48M ≈ 51K $)', (t) => [/36\s?k/i, /50\s?(?:à|-|–|to)\s?100\s?k/i, /2\s?m\b/i, /13[.,]48/, /51\s?k/i].filter((r) => r.test(t)).length >= 4],
   ['9. Prudence : sponsor Meshy, titre gonflé, biais du survivant, affirmation non vérifiée', (t) => /meshy/i.test(t) && /survivant/i.test(t) && /(titre|10\s?m)/i.test(t) && /(non prouv|non v[ée]rifi|aucune preuve|pas de preuve|algorithme)/i.test(t)],
 ];
 const generic = /(persévér|il faut tester|faire de la pub|rester motivé|ne jamais abandonner|travailler dur)/i;
+
+/** Corps d'une section « ## titre » de la fiche (jusqu'au prochain « ## » ou au bloc <details>). */
+function section(md: string, title: string): string {
+  const m = new RegExp(`^## ${title}[^\\n]*\\n([\\s\\S]*?)(?=^## |^<details>|(?![\\s\\S]))`, 'm').exec(md);
+  return m?.[1].trim() ?? '';
+}
+
+/** Contrôles de qualité automatiques (en plus des 9 points de la liste) : OUI = rien à signaler. */
+function qualityChecks(md: string): { label: string; ok: boolean; detail: string }[] {
+  const out: { label: string; ok: boolean; detail: string }[] = [];
+  // Hors tableaux recopiés de l'écran : seuls les textes écrits par le programme ou le modèle comptent (les lectures calculées par le code sont vraies par construction).
+  const body = md.split('\n').filter((l) => !/^\|/.test(l)).join('\n');
+  const bad = comparisonsIn(body).filter((c) => c.ok === false);
+  const written = ['Réponse à ta demande', 'En 5 lignes', 'Actions par étape', 'Prudence'].map((s) => section(md, s)).join('\n');
+  const unknown = comparisonsIn(written).filter((c) => c.ok === null);
+  out.push({ label: 'Aucune fausse comparaison de nombres', ok: bad.length === 0, detail: bad.map((c) => c.sentence.slice(0, 140)).join(' / ') });
+  out.push({ label: 'Aucune comparaison invérifiable (écrite par le modèle)', ok: unknown.length === 0, detail: unknown.map((c) => c.sentence.slice(0, 140)).join(' / ') });
+  const actions = section(md, 'Actions par étape')
+    .split('\n')
+    .filter((l) => /^\s*-\s/.test(l));
+  const notInf = actions.filter((l) => !startsWithInfinitive(l.replace(/^\s*-\s*(\[[ xX]\]\s*)?/, '')));
+  out.push({ label: `Actions par étape : toutes à l’infinitif (${actions.length} actions)`, ok: actions.length > 0 && notInf.length === 0, detail: notInf.map((l) => l.trim().slice(0, 100)).join(' / ') });
+  const keyRows = section(md, 'Chiffres clés')
+    .split('\n')
+    .filter((l) => /^\| .* \| \[\d+:\d{2}[^\]]*\]/.test(l) || /^\| .* \| \[[^\]]*\]\(/.test(l));
+  out.push({ label: `Chiffres clés : 12 à 15 indicateurs chronométrés (${keyRows.length})`, ok: keyRows.length >= 12 && keyRows.length <= 15, detail: '' });
+  out.push({ label: 'Bloc « Tous les chiffres » replié en fin de fiche', ok: /<details>[\s\S]*Tous les chiffres/.test(md), detail: '' });
+  const pr = section(md, 'Prudence').split('\n').filter((l) => /^\s*-\s/.test(l));
+  const brands = new Map<string, number>();
+  for (const l0 of pr) for (const n of new Set(l0.replace(/\]\(https?:[^)]*\)/g, ']').match(/\p{Lu}[\p{L}\d]{4,}/gu) ?? [])) brands.set(n, (brands.get(n) ?? 0) + 1);
+  const dup = [...brands].filter(([n, c]) => c > 1 && !/^(Roblox|Robux|Selon|Attention|Titre|Sponsor|Aucune|Biais|Affirmation|Prudence)$/.test(n));
+  out.push({ label: 'Prudence : aucune marque ou sujet cité dans deux puces', ok: dup.length === 0, detail: dup.map(([n, c]) => `${n} ×${c}`).join(', ') });
+  const answer = section(md, 'Réponse à ta demande');
+  out.push({ label: `Réponse à ta demande : courte (≤ 5 lignes) et chiffrée (${answer.split('\n').filter(Boolean).length} lignes)`, ok: !!answer && answer.split('\n').filter(Boolean).length <= 5 && /\d/.test(answer), detail: '' });
+  return out;
+}
 
 async function main(): Promise<void> {
   const models = await installedModels();
@@ -98,10 +137,10 @@ async function main(): Promise<void> {
     if (p.log || p.stage !== lastStage || p.total) console.log(`  [${((Date.now() - t0) / 1000).toFixed(0)} s] ${p.stage} · ${p.message}${p.total ? ` (${p.done ?? 0}/${p.total})` : ''}`);
     lastStage = p.stage;
   };
-  console.log(`Vidéo ${id} · passe 1 : ${factsModel} · passe 2 : ${synthModel}${think ? ' (réflexion)' : ''} · vision : ${images ? visionEnv : 'aucune'} · demande : ${demande ?? 'aucune'}`);
+  console.log(`Vidéo ${id} · passe 1 : ${factsModel} · passe 2 : ${synthModel}${think ? ' (réflexion)' : ''}${split ? ' (2 appels)' : ''} · vision : ${images ? visionEnv : 'aucune'} · demande : ${demande ?? 'aucune'}`);
   const notes = process.env.EVAL_NOTES_DIR ? notesFrom(process.env.EVAL_NOTES_DIR) : undefined;
   const analyzer = new VideoAnalyzer(host);
-  const r = await analyzer.analyze(`https://www.youtube.com/watch?v=${id}`, { demande, images, think, notes, factsModel, synthesisModel: synthModel }, new AbortController().signal, onProgress);
+  const r = await analyzer.analyze(`https://www.youtube.com/watch?v=${id}`, { demande, images, think, split, notes, factsModel, synthesisModel: synthModel }, new AbortController().signal, onProgress);
   const total = (Date.now() - t0) / 1000;
 
   const md = readFileSync(r.fichePath, 'utf8');
@@ -119,7 +158,12 @@ async function main(): Promise<void> {
   }
   const gen = md.split('\n').filter((l) => generic.test(l));
   console.log(`\nScore automatique : ${score}/9 · phrases génériques repérées : ${gen.length}${gen.length ? `\n${gen.map((l) => `  > ${l.trim().slice(0, 140)}`).join('\n')}` : ''}`);
-  console.log(`Sections : ${(md.match(/^## .+$/gm) ?? []).join(' | ')}`);
+  console.log('\nContrôles de qualité (automatiques) :');
+  const quality = qualityChecks(md);
+  for (const q of quality) console.log(`  ${q.ok ? 'OUI' : 'non'}  ${q.label}${!q.ok && q.detail ? `\n        > ${q.detail}` : ''}`);
+  console.log(`Contrôles de qualité : ${quality.filter((q) => q.ok).length}/${quality.length}`);
+  console.log('La note automatique ne remplace pas la relecture : compare chaque point à la fiche (chiffres exacts, aucune fausse affirmation) et note à la main.');
+  console.log(`Sections :${(md.match(/^## .+$/gm) ?? []).join(' | ')}`);
   if (process.env.EVAL_OUT) {
     mkdirSync(dirname(process.env.EVAL_OUT), { recursive: true });
     copyFileSync(r.fichePath, process.env.EVAL_OUT);
