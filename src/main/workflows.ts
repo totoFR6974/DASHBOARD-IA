@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, writeFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { IMAGE_PROVIDERS } from './providers/comfyui';
+import type { ImageRunOptions } from './image-models';
 import { wantsTransparent } from './cutout';
 import type {
   AgentRole,
@@ -51,6 +52,8 @@ export interface TaskSpec {
   images?: string[];
   /** Images : détourer le résultat (fond transparent, original conservé). */
   transparent?: boolean;
+  /** Images : taille, graine et nombre demandés (lancer_workflow). */
+  imageOptions?: ImageRunOptions;
 }
 
 /** Ce que le moteur demande au Hub. */

@@ -1,6 +1,7 @@
 // Serveur MCP local du hub (transport « streamable HTTP », réponses JSON) : expose aux agents Claude les outils
-// `lister_agents` et `demander_a` pour confier une sous-tâche à un autre agent du hub, et `chercher_notes`
-// (recherche par le sens dans les bases de connaissances).
+// `lister_agents` et `demander_a` pour confier une sous-tâche à un autre agent du hub, `chercher_notes`
+// (recherche par le sens dans les bases de connaissances), `lister_modeles` (modèles locaux installés) et
+// `lancer_workflow` (workflow d'images précis, au lieu du réglage par défaut de l'Illustrateur).
 // Sécurité : écoute uniquement 127.0.0.1, port aléatoire, contrôle des en-têtes Host/Origin (anti DNS rebinding),
 // et UN JETON PAR TÂCHE (Bearer, 32 octets aléatoires, comparaison à temps constant) : la tâche appelante se déduit
 // du jeton, jamais d'un en-tête déclaratif (une tâche ne peut pas se faire passer pour une autre, par exemple une
@@ -9,9 +10,12 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { formatInventory, parseInventoryType, parseWorkflowArgs, WORKFLOW_PARAMS_TEXT, type ModelsInventory, type WorkflowRequest } from './model-tools';
 
 export const MCP_SERVER_NAME = 'hub';
-export const DELEGATION_TOOLS = [`mcp__${MCP_SERVER_NAME}__demander_a`, `mcp__${MCP_SERVER_NAME}__lister_agents`];
+export const DELEGATION_TOOLS = [`mcp__${MCP_SERVER_NAME}__demander_a`, `mcp__${MCP_SERVER_NAME}__lister_agents`, `mcp__${MCP_SERVER_NAME}__lancer_workflow`];
+/** Inventaire des modèles locaux (Ollama, images, workflows d'images) : lecture seule. */
+export const MODEL_TOOLS = [`mcp__${MCP_SERVER_NAME}__lister_modeles`];
 /** Recherche par le sens dans les bases de connaissances (lecture seule). */
 export const KNOWLEDGE_TOOLS = [`mcp__${MCP_SERVER_NAME}__chercher_notes`];
 /** Analyse d'une vidéo (YouTube ou fichier local) en fiche Markdown légère, tout en local. */
@@ -52,6 +56,10 @@ export interface McpToolHost {
    * `signal` est annulé si l'appelant coupe la requête (tâche annulée) : l'analyse doit alors s'arrêter.
    */
   analyzeVideo?(parentTaskId: string, urlOuChemin: string, demande: string | undefined, images: boolean, signal: AbortSignal): Promise<string>;
+  /** Modèles locaux installés et utilisables (Ollama, images ComfyUI, workflows d'images). */
+  listModels?(): Promise<ModelsInventory>;
+  /** Lance un workflow d'images (déjà validé) dans la discussion de la tâche appelante, comme demander_a avec l'Illustrateur. */
+  launchWorkflow?(parentTaskId: string, request: WorkflowRequest): Promise<DelegationResult>;
 }
 
 const TOOLS = [
@@ -116,8 +124,39 @@ const TOOLS = [
       additionalProperties: false,
     },
   },
+  {
+    name: 'lister_modeles',
+    description:
+      "Liste ce qui est installé et utilisable EN LOCAL sur le PC de l'utilisateur : modèles Ollama (nom, taille, vision), modèles d'images ComfyUI (celui de l'Illustrateur par défaut et les autres) et workflows d'images avec leurs paramètres. À appeler avant lancer_workflow, ou pour savoir quel modèle local choisir.",
+    inputSchema: {
+      type: 'object',
+      properties: {
+        type: { type: 'string', enum: ['ollama', 'images', 'workflows', 'tout'], description: "Ce qu'il faut lister (défaut : tout)." },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'lancer_workflow',
+    description:
+      `Génère une image avec un workflow d'images PRÉCIS (voir lister_modeles type=workflows) au lieu du réglage par défaut de l'Illustrateur ; l'image apparaît dans la discussion. Renvoie le(s) chemin(s) ABSOLU(s) des images. Paramètres du workflow : ${WORKFLOW_PARAMS_TEXT}.`,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        workflow: { type: 'string', description: 'Nom du workflow, tel que listé par lister_modeles (ex. z-image-turbo).' },
+        prompt: { type: 'string', description: "Description de l'image, EN ANGLAIS (sujet, style, couleurs, cadrage)." },
+        modele: { type: 'string', description: 'Facultatif : le modèle fait partie du workflow, seul celui du workflow est accepté (pour un autre modèle, lance un autre workflow).' },
+        taille: { type: 'string', description: 'Facultatif : « LARGEURxHAUTEUR » (ex. 1024x768), multiples de 16. Défaut 1024x1024.' },
+        graine: { type: 'integer', minimum: 0, description: 'Facultatif : graine, pour refaire la même image.' },
+        nombre: { type: 'integer', minimum: 1, maximum: 4, description: "Facultatif : nombre d'images (défaut 1)." },
+        fond_transparent: { type: 'boolean', description: 'true = image aussi détourée (PNG à fond transparent « …-detoure.png », original conservé).' },
+      },
+      required: ['workflow', 'prompt'],
+      additionalProperties: false,
+    },
+  },
 ];
-const DELEGATION_TOOL_NAMES = new Set(['lister_agents', 'demander_a']);
+const DELEGATION_TOOL_NAMES = new Set(['lister_agents', 'demander_a', 'lancer_workflow']);
 
 interface RpcMessage {
   jsonrpc?: string;
@@ -271,7 +310,7 @@ export class McpServer {
           capabilities: { tools: { listChanged: false } },
           serverInfo: { name: 'hub-ia', version: '0.1.0' },
           instructions:
-            'Outils du Hub IA : lister_agents puis demander_a pour confier une sous-tâche à un autre agent ; chercher_notes pour retrouver par le sens un passage des notes de l’utilisateur ; analyser_video pour transformer une vidéo YouTube en fiche Markdown légère (texte horodaté + images clés).',
+            'Outils du Hub IA : lister_agents puis demander_a pour confier une sous-tâche à un autre agent ; chercher_notes pour retrouver par le sens un passage des notes de l’utilisateur ; analyser_video pour transformer une vidéo YouTube en fiche Markdown légère (texte horodaté + images clés) ; lister_modeles pour voir les modèles locaux installés (Ollama, images, workflows) ; lancer_workflow pour générer une image avec un workflow précis.',
         });
       }
       case 'ping':
@@ -311,9 +350,7 @@ export class McpServer {
           ...(transparent === undefined ? {} : { transparent }),
           ...(imagePaths.length ? { images: imagePaths } : {}),
         });
-        const label = (p: string) => (p.toLowerCase().endsWith('-detoure.png') ? `${p} (détourée, fond transparent)` : p);
-        const images = r.images?.length ? `\n\nImages générées :\n${r.images.map((p) => `- ${label(p)}`).join('\n')}` : '';
-        return text(`${r.text || '(réponse vide)'}${images}`);
+        return text(delegationText(r));
       }
       if (name === 'chercher_notes') {
         const question = String(args?.question ?? '').trim();
@@ -321,6 +358,20 @@ export class McpServer {
         const base = typeof args?.base === 'string' && args.base.trim() ? args.base.trim() : undefined;
         const n = Number(args?.nombre);
         return text(await this.host.searchNotes(parent, question, base, Number.isFinite(n) ? Math.max(1, Math.min(20, Math.round(n))) : undefined));
+      }
+      if (name === 'lister_modeles') {
+        if (!this.host.listModels) return text("L'inventaire des modèles n'est pas disponible.", true);
+        const asked = parseInventoryType(args?.type);
+        if ('error' in asked) return text(asked.error, true);
+        return text(formatInventory(await this.host.listModels(), asked.type));
+      }
+      if (name === 'lancer_workflow') {
+        if (!parent) return text('Lancement impossible : tâche appelante inconnue.', true);
+        if (!this.host.listModels || !this.host.launchWorkflow) return text("Le lancement de workflows n'est pas disponible.", true);
+        const parsed = parseWorkflowArgs(args, (await this.host.listModels()).workflows);
+        if ('error' in parsed) return text(parsed.error, true);
+        const r = await this.host.launchWorkflow(parent, parsed.request);
+        return text(delegationText(r));
       }
       if (name === 'analyser_video') {
         const cible = String(args?.url_ou_chemin ?? '').trim();
@@ -362,6 +413,13 @@ export function chooseNotesBase(
       `Base « ${requested} » inconnue ou non accessible : par défaut, chercher_notes ne fouille que les bases liées à la tâche (discussion, dossier de travail) — ici : ${list}. ` +
       "L'utilisateur peut autoriser la recherche dans toutes les bases (Réglages › Agents).",
   };
+}
+
+/** Résultat d'une délégation (demander_a, lancer_workflow) : texte de l'agent, puis chemins des images générées. */
+function delegationText(r: DelegationResult): string {
+  const label = (p: string) => (p.toLowerCase().endsWith('-detoure.png') ? `${p} (détourée, fond transparent)` : p);
+  const images = r.images?.length ? `\n\nImages générées :\n${r.images.map((p) => `- ${label(p)}`).join('\n')}` : '';
+  return `${r.text || '(réponse vide)'}${images}`;
 }
 
 /** Empreinte SHA-256 d'un jeton (32 octets : longueur fixe pour timingSafeEqual). */

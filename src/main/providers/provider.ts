@@ -1,4 +1,5 @@
 // Contrat commun à tous les connecteurs d'IA. Ajouter une IA = écrire une classe qui respecte ce contrat.
+import type { ImageRunOptions } from '../image-models';
 import type { ChatMessage, ClaudeEffort, ClaudePermission, ProviderInfo, TaskActivity, TaskUsage } from '../../shared/types';
 
 export interface RunContext {
@@ -35,6 +36,8 @@ export interface RunContext {
   systemAppend?: string;
   /** Images : le résultat sera détouré (fond transparent) → prompt adapté (sujet isolé sur fond uni). */
   transparent?: boolean;
+  /** Images : taille, graine, nombre d'images demandés (outil lancer_workflow) ; absent = réglages par défaut. */
+  imageOptions?: ImageRunOptions;
   /**
    * Claude : clé de session PERSISTANTE (identifiant de la discussion). Le message va dans la session ouverte de
    * cette discussion (gardée jusqu'à l'arrêt du hub) au lieu d'un nouveau process. Absent = un process par message

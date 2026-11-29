@@ -19,6 +19,9 @@
 //   delegate-transparent   idem avec fond_transparent: true
 //   delegate-cancel   idem, puis attend (le hub annule pendant la sous-tâche)
 //   notes             appel MCP réel de mcp__hub__chercher_notes
+//   models            appel MCP réel de mcp__hub__lister_modeles (« type : <ollama|images|workflows|tout> » pour choisir)
+//   workflow          appel MCP réel de mcp__hub__lancer_workflow (sdxl, 768x512, graine 7, 2 images ; « workflow : <nom> »
+//                     et « taille : <LxH> » dans le prompt pour changer ; « sans-prompt » pour tester l'erreur)
 //   attachments       relit les pièces jointes listées dans le prompt et vérifie les dossiers --add-dir
 //   notloggedin       erreur « Not logged in · Please run /login »
 //   oauth             erreur « OAuth session expired and could not be refreshed »
@@ -482,6 +485,29 @@ async function notes() {
   finish();
 }
 
+async function models() {
+  const type = /type\s*:\s*(\w+)/i.exec(prompt)?.[1];
+  const block = await assistantMessage('Je regarde les modèles installés.', { name: 'mcp__hub__lister_modeles', input: type ? { type } : {} });
+  const r = await runTool(block);
+  await assistantMessage(`${SIGNATURE} Résultat de lister_modeles${r.isError ? ' (ERREUR)' : ''} :\n\n${r.text}`);
+  finish();
+}
+
+async function workflow() {
+  const wf = /workflow\s*:\s*(\S+)/i.exec(prompt)?.[1] ?? 'sdxl';
+  const taille = /taille\s*:\s*(\d+x\d+)/i.exec(prompt)?.[1] ?? '768x512';
+  const input = { workflow: wf, prompt: /sans-prompt/.test(prompt) ? '' : 'a small red barn in a wheat field, golden hour', taille, graine: 7, nombre: 2 };
+  const block = await assistantMessage('Je lance le workflow demandé.', { name: 'mcp__hub__lancer_workflow', input });
+  const r = await runTool(block);
+  const images = [...new Set([...r.text.matchAll(/^- (.+?\.png)(?: \(détourée, fond transparent\))?$/gm)].map((m) => m[1]))];
+  await assistantMessage(
+    r.isError
+      ? `${SIGNATURE} Le workflow a échoué : ${r.text}`
+      : `${SIGNATURE} Workflow terminé (${images.length} image(s)).\n\n${images.map((p) => `- ${p}`).join('\n')}`,
+  );
+  finish();
+}
+
 function inside(file, dir) {
   const n = (p) => (caseInsensitive ? resolve(p).toLowerCase() : resolve(p)).replace(/[\\/]+$/, '');
   const f = n(file);
@@ -673,6 +699,12 @@ switch (scenario) {
     break;
   case 'notes':
     await notes();
+    break;
+  case 'models':
+    await models();
+    break;
+  case 'workflow':
+    await workflow();
     break;
   case 'echo': {
     // Répète le texte qui suit le mot-clé (ex. citer un chemin d'image dans la réponse).

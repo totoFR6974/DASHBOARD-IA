@@ -134,6 +134,25 @@ export class OllamaModels {
 
   async state(): Promise<OllamaCatalogState> {
     const [tags, free] = await Promise.all([this.tags(), this.freeDiskBytes()]);
+    const installed = await this.describeInstalled(tags);
+    const cur = this.current;
+    return {
+      running: tags !== null,
+      installed,
+      totalBytes: installed.reduce((s, m) => s + m.sizeBytes, 0),
+      ...(free !== undefined ? { freeDiskBytes: free } : {}),
+      hardware: this.hardware(),
+      pulling: cur && (cur.progress.state === 'queued' || cur.progress.state === 'running') ? cur.progress : null,
+    };
+  }
+
+  /** Modèles installés (du plus gros au plus petit) et état du serveur : sans disque ni machine, pour l'outil MCP lister_modeles. */
+  async installedModels(): Promise<{ running: boolean; installed: InstalledOllamaModel[] }> {
+    const tags = await this.tags();
+    return { running: tags !== null, installed: await this.describeInstalled(tags) };
+  }
+
+  private async describeInstalled(tags: Tag[] | null): Promise<InstalledOllamaModel[]> {
     const roles = this.host.roles();
     const embed = this.host.embedModel();
     const installed: InstalledOllamaModel[] = [];
@@ -151,15 +170,7 @@ export class OllamaModels {
       });
     }
     installed.sort((a, b) => b.sizeBytes - a.sizeBytes);
-    const cur = this.current;
-    return {
-      running: tags !== null,
-      installed,
-      totalBytes: installed.reduce((s, m) => s + m.sizeBytes, 0),
-      ...(free !== undefined ? { freeDiskBytes: free } : {}),
-      hardware: this.hardware(),
-      pulling: cur && (cur.progress.state === 'queued' || cur.progress.state === 'running') ? cur.progress : null,
-    };
+    return installed;
   }
 
   // ---------- Vérification d'un nom ----------

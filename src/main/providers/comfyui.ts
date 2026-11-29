@@ -4,7 +4,7 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { ProviderInfo } from '../../shared/types';
 import type { ImageEngine } from '../image-engine';
-import { imagePreset } from '../image-models';
+import { DEFAULT_IMAGE_SIZE, IMAGE_PRESETS, imagePreset, type ImageRunOptions } from '../image-models';
 import { promptForCutout } from '../cutout';
 import { CancelledError, type Provider, type RunContext, type RunResult } from './provider';
 import { detectAppleChip, testOnlyEnv } from '../platform';
@@ -33,6 +33,13 @@ export function macModelChoice(presetId: string, memoryGb: number | null, instal
   return { presetId, error: `${why}. Installe SDXL (Réglages › Modules complémentaires › Images locales), il tient dans ${memoryGb} Go.` };
 }
 
+/** Ligne de réglages ajoutée au résultat quand ils ont été demandés (taille, graine, nombre) ; vide sinon. */
+function optionsLine(opts: ImageRunOptions | undefined, seed: number | undefined): string {
+  if (!opts) return '';
+  const parts = [`${opts.width ?? DEFAULT_IMAGE_SIZE}x${opts.height ?? DEFAULT_IMAGE_SIZE}`, ...(seed !== undefined ? [`graine ${seed}`] : []), ...(opts.count ? [`${opts.count} image(s)`] : [])];
+  return `\nRéglages : ${parts.join(', ')}`;
+}
+
 export class ComfyUIProvider implements Provider {
   readonly id = 'comfyui';
   readonly name = 'Images (ComfyUI)';
@@ -43,6 +50,16 @@ export class ComfyUIProvider implements Provider {
     /** Dossier des images générées dans les discussions (<workspace>/images). */
     private imagesDir: () => string,
   ) {}
+
+  /** Images simulées (tests) : aucun modèle n'est requis, tous les préréglages sont utilisables. */
+  simulated(): boolean {
+    return fakeImages();
+  }
+
+  /** Préréglages utilisables maintenant (installés ; tous en mode simulé), du meilleur au moins bon. */
+  usablePresetIds(): string[] {
+    return fakeImages() ? [...IMAGE_PRESETS].sort((a, b) => b.rank - a.rank).map((p) => p.id) : this.engine.models();
+  }
 
   async describe(): Promise<ProviderInfo> {
     if (fakeImages()) {
@@ -90,8 +107,9 @@ export class ComfyUIProvider implements Provider {
     await this.freeOllamaVram(ctx);
 
     // Graine fixable pour les comparaisons (variable d'environnement HUB_IMAGE_SEED), aléatoire sinon.
-    const seed = Number.isFinite(Number(process.env.HUB_IMAGE_SEED)) && process.env.HUB_IMAGE_SEED ? Number(process.env.HUB_IMAGE_SEED) : randomInt(0, 2 ** 31);
-    const graph = preset.buildGraph(prompt, seed);
+    const opts = ctx.imageOptions;
+    const seed = opts?.seed ?? (Number.isFinite(Number(process.env.HUB_IMAGE_SEED)) && process.env.HUB_IMAGE_SEED ? Number(process.env.HUB_IMAGE_SEED) : randomInt(0, 2 ** 31));
+    const graph = preset.buildGraph(prompt, seed, opts);
 
     let promptId = '';
     const onAbort = () => {
@@ -152,7 +170,7 @@ export class ComfyUIProvider implements Provider {
         }
       }
       if (images.length === 0) throw new Error("ComfyUI n'a renvoyé aucune image");
-      const output = `Image générée (${model}) :\n${images.map((p) => `- ${p}`).join('\n')}\n\nPrompt : ${prompt}`;
+      const output = `Image générée (${model}) :\n${images.map((p) => `- ${p}`).join('\n')}\n\nPrompt : ${prompt}${optionsLine(opts, seed)}`;
       ctx.onDelta(output);
       return { output, images, usage: { durationMs: Date.now() - started } };
     } catch (err) {
@@ -177,11 +195,13 @@ export class ComfyUIProvider implements Provider {
     });
     const destDir = ctx.addDirs?.[0] ?? this.imagesDir();
     mkdirSync(destDir, { recursive: true });
-    const file = join(destDir, `image-${new Date().toISOString().replace(/[:.]/g, '-')}-1.png`);
-    writeFileSync(file, fakeIllustration(randomInt(0, 3)));
-    const output = `Image générée (simulée) :\n- ${file}\n\nPrompt : ${prompt}`;
+    const opts = ctx.imageOptions;
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+    const files = Array.from({ length: opts?.count ?? 1 }, (_, i) => join(destDir, `image-${stamp}-${i + 1}.png`));
+    files.forEach((f, i) => writeFileSync(f, fakeIllustration(opts?.seed !== undefined ? opts.seed + i : randomInt(0, 3))));
+    const output = `Image générée (simulée) :\n${files.map((f) => `- ${f}`).join('\n')}\n\nPrompt : ${prompt}${optionsLine(opts, opts?.seed)}`;
     ctx.onDelta(output);
-    return { output, images: [file], usage: { durationMs: Date.now() - started } };
+    return { output, images: files, usage: { durationMs: Date.now() - started } };
   }
 
   /** Décharge les modèles Ollama de la carte graphique (mémoire partagée avec le modèle d'image). */
