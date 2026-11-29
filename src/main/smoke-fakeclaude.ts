@@ -799,6 +799,7 @@ export async function smokeFakeClaude(win: BrowserWindow, outDir: string, shot: 
       for (let i = 0; i < 40 && !names().length; i++) await sleep(250);
       const all = names();
       const open = !m().classList.contains('hidden');
+      const titles = [...m().querySelectorAll('.slash-title')].map((e) => e.textContent);
       await type('/co');
       const co = names();
       const fr = m().querySelector('.slash-item.active .slash-desc')?.textContent ?? '';
@@ -827,12 +828,17 @@ export async function smokeFakeClaude(win: BrowserWindow, outDir: string, shot: 
       await sleep(200);
       key('Enter'); // déjà complète : part
       await sleep(600);
-      return { open, all, byAlias, co, fr, arg, active2, completed, closedAfter, plugin, skillTag, escClosed, afterComplete, cleared: input.value === '' };
+      return { open, all, titles, byAlias, co, fr, arg, active2, completed, closedAfter, plugin, skillTag, escClosed, afterComplete, cleared: input.value === '' };
     })()`);
     await shot('fc-slash-menu');
     check(
       'SL « / » : liste des commandes annoncées par Claude (internes masquées, plugin retrouvé par son alias)',
       menu?.open === true && menu?.all?.includes('/compact') && menu?.all?.includes('/context') && !menu?.all?.some((n: string) => n.includes('__')) && menu?.plugin?.[0] === '/pdf' && menu?.byAlias?.[0] === '/pdf',
+      menu,
+    );
+    check(
+      'SL catégories : « Hub » (/video) en tête, puis « Claude Code »',
+      menu?.all?.[0] === '/video' && menu?.titles?.[0] === 'Hub' && menu?.titles?.[1] === 'Claude Code',
       menu,
     );
     check(

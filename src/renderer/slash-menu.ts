@@ -1,6 +1,7 @@
 // Autocomplétion des commandes de Claude Code dans la saisie : « / » au début du message ouvre la liste
 // (filtrée au fil de la frappe), comme dans Claude Desktop. La liste vient de Claude lui-même (annoncée au début
-// de chaque session) : les nouvelles commandes des mises à jour apparaissent seules.
+// de chaque session) : les nouvelles commandes des mises à jour apparaissent seules. Les commandes propres au hub
+// (/video…) sont regroupées en tête, dans une catégorie « Hub », au-dessus de celles de Claude Code.
 // Clavier : ↑ ↓ pour choisir, Tab ou Entrée pour compléter, Échap pour fermer. Entrée sur une commande déjà complète
 // envoie le message normalement.
 import type { ClaudeCommand } from '../shared/types';
@@ -107,7 +108,7 @@ export function attachSlashMenu(opts: SlashMenuOptions): SlashMenu {
   const menu = document.createElement('div');
   menu.className = 'slash-menu hidden';
   menu.setAttribute('role', 'listbox');
-  menu.setAttribute('aria-label', 'Commandes de Claude Code');
+  menu.setAttribute('aria-label', 'Commandes du hub et de Claude Code');
   anchor.append(menu);
 
   const queryOf = (): string | null => {
@@ -157,11 +158,17 @@ export function attachSlashMenu(opts: SlashMenuOptions): SlashMenu {
       return;
     }
     const claude = claudeOn ? commands ?? [] : [];
-    shown = rankCommands([...claude.filter((c) => !LOCAL_COMMANDS.some((l) => l.name === c.name)), ...LOCAL_COMMANDS], q);
+    // Deux catégories : les commandes du hub d'abord, puis celles de Claude Code (index commun pour le clavier).
+    const hub = rankCommands(LOCAL_COMMANDS, q);
+    const cc = claudeOn ? rankCommands(claude.filter((c) => !LOCAL_COMMANDS.some((l) => l.name === c.name)), q) : [];
+    shown = [...hub, ...cc];
     index = Math.min(index, Math.max(0, shown.length - 1));
-    const title = document.createElement('div');
-    title.className = 'slash-title';
-    title.textContent = !claudeOn ? 'Commandes du hub' : claude.length ? 'Commandes de Claude Code' : 'Commandes de Claude Code : liste pas encore reçue (elle arrive au début de la prochaine session)';
+    const heading = (text: string) => {
+      const t = document.createElement('div');
+      t.className = 'slash-title';
+      t.textContent = text;
+      return t;
+    };
     const items = shown.map((c, i) => {
       const { text, skill } = split(c);
       const row = document.createElement('button');
@@ -202,13 +209,19 @@ export function attachSlashMenu(opts: SlashMenuOptions): SlashMenu {
       });
       return row;
     });
+    const parts: HTMLElement[] = [];
+    if (hub.length) parts.push(heading('Hub'), ...items.slice(0, hub.length));
+    if (claudeOn) {
+      if (!claude.length) parts.push(heading('Claude Code : liste pas encore reçue (elle arrive au début de la prochaine session)'));
+      else if (cc.length) parts.push(heading('Claude Code'), ...items.slice(hub.length));
+    }
     if (!items.length) {
       const none = document.createElement('div');
       none.className = 'slash-none';
       none.textContent = 'Aucune commande ne correspond';
-      items.push(none as unknown as HTMLButtonElement);
+      parts.push(none);
     }
-    menu.replaceChildren(title, ...items);
+    menu.replaceChildren(...parts);
     menu.classList.remove('hidden');
     if (shown.length) input.setAttribute('aria-activedescendant', `slash-${index}`);
     highlight();
