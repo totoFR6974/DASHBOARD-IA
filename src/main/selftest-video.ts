@@ -73,6 +73,7 @@ import {
   fallbackParts,
   fallbackQueries,
   FICHE_VERSION,
+  finalizeParts,
   fitFacts,
   groundProject,
   mergeNoteHits,
@@ -86,12 +87,27 @@ import {
   projectPrompt,
   screenCueScore,
   selectFacts,
+  splitFigures,
   SYNTH_SYSTEM,
   synthesisPrompt,
   type SynthesisParts,
   toolSummary,
   ungroundedNumbers,
 } from './video-facts';
+import {
+  cleanFactText,
+  dedupeBullets,
+  filterActions,
+  parseNumber,
+  parseScreenTables,
+  renderScreenTable,
+  repairScreenText,
+  sanitizeComparisons,
+  startsWithInfinitive,
+  stripInventedCurrency,
+  titleClaimLine,
+  verifyComparison,
+} from './video-checks';
 import { findExecutable, isAllowedToolUrl, TOOL_ASSETS, toolPlatform, VideoTools } from './video-tools';
 
 type Check = (ok: boolean, label: string) => void;
@@ -127,6 +143,7 @@ export async function testVideo(check: Check): Promise<void> {
     testSubtitles(check);
     testFrames(check);
     testFacts(check, root);
+    testChecks(check);
     testFicheText(check);
     testCache(check);
     testTools(check, root);
@@ -364,7 +381,7 @@ function testFacts(check: Check, root: string): void {
   check(/TEL QUEL|tel quel/.test(EXTRACT_SYSTEM) && /EXPLOITABLES/.test(EXTRACT_SYSTEM) && /Phrases génériques interdites/.test(SYNTH_SYSTEM) && /non précisé/.test(SYNTH_SYSTEM), 'consignes système : exploitable, valeurs telles quelles, génériques interdites, « non précisé »');
   const sp = synthesisPrompt({ meta: { title: 'T', channel: 'C', duration: 100, description: 'Sponsor : Meshy' }, facts: kept, demande: 'est-ce utile ?' });
   check(sp.includes('Prudence') && sp.includes('Actions par étape') && sp.includes('Réponse à ta demande') && sp.includes('Meshy') && sp.includes('est-ce utile ?'), 'synthesisPrompt : sections imposées, description (sponsor) et demande');
-  check(synthesisPrompt({ meta: { title: 'How I Made $10M Robux', channel: 'C', duration: 100, description: '' }, facts: kept }).includes('Attention au titre') && !sp.includes('Attention au titre'), 'synthesisPrompt : mise en garde seulement si le titre mêle monnaie réelle et monnaie de jeu');
+  check(synthesisPrompt({ meta: { title: 'How I Made $10M Robux', channel: 'C', duration: 100, description: '' }, facts: kept, titleClaim: true }).includes('AUCUNE puce sur le titre') && !sp.includes('AUCUNE puce sur le titre'), 'synthesisPrompt : le titre est laissé au code seulement quand il mêle monnaie réelle et monnaie de jeu');
   check(!synthesisPrompt({ meta: { title: 'T', channel: '', duration: 100, description: '' }, facts: kept }).includes('Réponse à ta demande'), 'synthesisPrompt : pas de section « Réponse » sans demande');
 
   // Images : mots qui annoncent un écran
@@ -427,6 +444,7 @@ function testFacts(check: Check, root: string): void {
   // Garde-fous : chiffres et notes
   check(JSON.stringify(ungroundedNumbers('Le revenu est 13483 et 9 999 et 8,4 % [1:05]', ['Revenue 13,483 Robux', 'rétention 8,4 %'])) === '["9 999"]'.replace('9 999', '9999') || ungroundedNumbers('Le revenu est 13483 et 9999 [1:05]', ['Revenue 13,483 Robux']).join() === '9999', 'ungroundedNumbers : chiffre absent de la vidéo signalé, séparateurs ignorés');
   check(ungroundedNumbers('Rien de 12 ou 5 ici [10:45]', ['x']).length === 0, 'ungroundedNumbers : petits nombres et horodatages ignorés');
+  check(ungroundedNumbers('Pic de 1,300 joueurs [1:05]', ['pic de 1 300 joueurs']).length === 0, 'ungroundedNumbers : « 1 300 » et « 1,300 » sont le même nombre');
   const hits: NoteHit[] = [{ title: 'Budget pub', path: 'Jeu/Budget pub.md', excerpt: 'On met 5 crédits', score: 0.8 }, { title: 'Budget pub', path: 'Jeu/Budget pub.md', heading: 'Test', excerpt: 'doublon', score: 0.4 }, { title: 'Monde', path: 'Monde/Zone.md', excerpt: 'Zone', score: 0.6 }];
   const mh = mergeNoteHits([hits]);
   check(mh.length === 3 && mh[0].score === 0.8, 'mergeNoteHits : classées par score');
@@ -768,6 +786,121 @@ async function testWhisperBridge(check: Check): Promise<void> {
   check(/annulée/.test((await failure(bridge.request(Buffer.alloc(8), ac2.signal))) ?? ''), 'WhisperBridge : signal déjà annulé');
   check(/pas répondu/.test((await failure(bridge.request(Buffer.alloc(8), ac.signal, 30))) ?? ''), 'WhisperBridge : délai dépassé');
   check((HUB_METHODS as readonly string[]).includes('transcribeDone'), 'transcribeDone déclarée dans HUB_METHODS');
+}
+
+// ---------- Garde-fous du code (video-checks.ts) ----------
+
+const SCREEN_STATS = [
+  'Type : tableau de statistiques',
+  '',
+  'Texte :',
+  'Benchmarks based on experiences with similar players',
+  '',
+  '| Indicateur | Valeur | Variation | Position | 50th | 90th |',
+  '| --- | --- | --- | --- | --- | --- |',
+  '| Average playtime | 29.6 min | ↓ 5.6% | 80th | 20.4 min | 41.4 min |',
+  '| Day 1 retention | 17.44% | ↑ 13.2% | 88th | 13.17% | 17.70% |',
+  '| Average revenue per paying user | $134.1 | ↑ 26.6% | 84th | 87.1 | 173.9 |',
+  '| Qualified play through rate | 0.81% | ↓ 2.1% | 44th | 0.87% | 1.31% |',
+].join('\n');
+
+function testChecks(check: Check): void {
+  const f = (t: string, fait: string, valeurs: string[], importance: number, type: Fact['type'] = 'chiffre', etape?: Fact['etape']): Fact => ({ t, sec: parseTimestamp(t), type, fait, valeurs, importance, ...(etape ? { etape } : {}) });
+
+  // Nombres et comparaisons
+  check(parseNumber('13,483,776') === 13483776 && parseNumber('29.6') === 29.6 && parseNumber('2,5') === 2.5 && parseNumber('aucun') === null, 'parseNumber : séparateurs de milliers et décimales, texte sans nombre');
+  check(verifyComparison('Durée moyenne de 29,6 min, inférieure à la moyenne de 20,4 min') === false, 'verifyComparison : « 29,6 inférieur à 20,4 » est faux');
+  check(verifyComparison('Durée moyenne de 29,6 min, supérieure à la moyenne de 20,4 min') === true && verifyComparison('Un chiffre sans comparaison 12') === null, 'verifyComparison : comparaison juste confirmée, phrase sans comparaison ignorée');
+  const sc = sanitizeComparisons('- La durée moyenne de jeu par session de 29,6 min est inférieure à la moyenne de 20,4 min sur la période étudiée [5:22].\n- Le taux de 17,44 % est supérieur à la médiane de 13,17 % [5:22].\n- La mise à jour était plus longue que prévu et tout le monde a attendu.');
+  check(!/inférieure/.test(sc.text) && /29,6 min/.test(sc.text) && /supérieur à la médiane de 13,17/.test(sc.text) && /plus longue que prévu/.test(sc.text) && sc.removed.length === 1, `sanitizeComparisons : fausse comparaison retirée (valeur gardée), juste gardée, phrase sans nombre intacte (${sc.removed.length} retirée)`);
+  check(cleanFactText('Durée de 29,6 min, ce qui est inférieur à la moyenne de 20,4 min') === 'Durée de 29,6 min' && cleanFactText('Retention de 8,4 %') === 'Retention de 8,4 %', 'cleanFactText : la comparaison du modèle est retirée du fait, les valeurs restent');
+  const cleaned = selectFacts([f('5:22', 'Durée de jeu de 29,6 min, inférieure à la moyenne de 20,4 min', ['29,6 min'], 5)]);
+  check(cleaned.length === 1 && !/inférieur/.test(cleaned[0].fait) && cleaned[0].valeurs[0] === '29,6 min', 'selectFacts : comparaison fausse retirée du fait');
+
+  // Unités monétaires
+  const voice = 'so in total I made thirteen million robux which is about 51 thousand dollars and I spent 36 thousand';
+  check(!stripInventedCurrency('Revenu moyen de 134,1 $ par payant', voice).text.includes('$'), 'stripInventedCurrency : « $ » absent de la source retiré');
+  check(stripInventedCurrency('Soit 51 000 $ [9:00]', voice).removed.length === 0 && stripInventedCurrency('Soit 51K $', voice).removed.length === 0, 'stripInventedCurrency : une somme dite en dollars garde son unité');
+
+  // Tableaux lus à l'écran
+  const tables = parseScreenTables([{ time: 322.5, text: SCREEN_STATS }]);
+  check(tables.length === 1 && tables[0].rows.length === 4, 'parseScreenTables : un tableau, 4 lignes recopiées');
+  const shown = tables.length ? renderScreenTable(tables[0]) : '';
+  check(shown.includes('| Indicateur | Valeur | Variation | Position | 50th | 90th |') && shown.includes('| Average playtime | 29.6 min | ↓ 5.6% | 80th | 20.4 min | 41.4 min |') && shown.includes('| Day 1 retention | 17.44% | ↑ 13.2% | 88th | 13.17% | 17.70% |'), 'renderScreenTable : colonnes d’origine, lignes recopiées telles quelles');
+  check(shown.includes('134.1') && !shown.includes('$134.1'), 'renderScreenTable : « $ » inventé devant 134.1 retiré');
+  check(/Average playtime[^\n]*au-dessus de la médiane[^\n]*en dessous du 90e/.test(shown) && /Qualified play through rate[^\n]*en dessous de la médiane/.test(shown), 'tableReading : positions par rapport à la médiane et au 90e percentile calculées par le code');
+  check(!repairScreenText(SCREEN_STATS).includes('$134.1'), 'repairScreenText : « $ » inventé retiré du texte lu');
+  check(parseScreenTables([{ time: 1, text: 'Type : jeu\nTexte : Shop 500 coins' }]).length === 0, 'parseScreenTables : pas de tableau, rien recopié');
+  const stacked = parseScreenTables([{ time: 322.5, text: 'Type : tableau de statistiques\n\nTexte :\nBenchmarks\nDaily\n\nAverage playtime\n29.6 min ↓ 5.6%\n80th\n50th 20.4 min\n90th 41.4 min\n\nDay 1 retention\n17.44% ↑ 13.2%\n88th\n50th 13.17%\n90th 17.70%\n\nQualified play through rate...\n0.81% ↓ 2.1%\n44th\n50th 0.87%\n90th 1.31%' }]);
+  const stackedShown = stacked.length ? renderScreenTable(stacked[0]) : '';
+  check(stacked.length === 1 && stacked[0].rows.length === 3 && stackedShown.includes('| Average playtime | 29.6 min | ↓ 5.6% | 80th | 20.4 min | 41.4 min |') && stackedShown.includes('| Qualified play through rate... | 0.81% | ↓ 2.1% | 44th | 0.87% | 1.31% |') && /Average playtime : 29.6 min — au-dessus de la médiane/.test(stackedShown), 'parseScreenTables : tableau écrit en blocs empilés remis en tableau, valeurs inchangées, lecture calculée');
+  check(parseScreenTables([{ time: 1, text: 'Texte :\nScore\n12 points\nNiveau\n3' }]).length === 0, 'parseScreenTables : deux lignes « nom / valeur » sans repères ne font pas un tableau');
+
+  // Actions : uniquement des actions à l'infinitif, issues d'un fait d'action
+  const facts = [
+    f('1:00', 'Choisir comme objectif de pub « Plays » avec 8 crédits par jour', ['Plays', '8 crédits par jour'], 5, 'reglage', 'pub'),
+    f('2:00', 'Le jeu a eu 15 300 joueurs au pic de la mise à jour', ['15 300 joueurs'], 5, 'chiffre', 'mises_a_jour'),
+    f('3:00', 'Attendre que les bugs soient corrigés avant de lancer une publicité', ['avant correction'], 5, 'avertissement', 'lancement'),
+  ];
+  const act = filterActions('### Pub\n- [ ] Régler l’objectif Plays avec 8 crédits par jour [1:00]\n### Mises à jour\n- [ ] Le jeu a eu 15 300 joueurs au pic de la mise à jour [2:00]\n### Lancement\n- [ ] Attendre la correction des bugs avant de lancer une publicité [3:00]\n- [ ] Faire de la pub [9:00]', facts);
+  check(act.kept === 2 && /Régler l’objectif Plays/.test(act.text) && /Attendre la correction/.test(act.text) && !/Le jeu a eu/.test(act.text) && !/Faire de la pub/.test(act.text) && !/### Mises à jour/.test(act.text), `filterActions : infinitifs tirés d’un fait d’action gardés, constat et ligne sans source retirés, titre vide supprimé (${act.dropped.length} retirées)`);
+  check(startsWithInfinitive('Régler le budget') && startsWithInfinitive('**Lancer** une pub') && !startsWithInfinitive('Le jeu a eu 3 joueurs') && !startsWithInfinitive('Budget de 8 crédits'), 'startsWithInfinitive : verbe à l’infinitif reconnu, article ou nom refusé');
+
+  // Chiffres clés : limite, doublons, détails inutiles, tableau d'écran déjà recopié
+  const many: Fact[] = Array.from({ length: 24 }, (_, i) => f(formatTime(60 + i * 40), `Indicateur numéro ${i} mesuré sur la période pour le jeu`, [`${1000 + i * 7} joueurs`], 3 + (i % 3)));
+  const extra = [
+    f('0:30', 'Solde du compte affiché : 4,60', ['4,60'], 5),
+    f('9:00', 'Total gagné de 13 483 776 Robux', ['13 483 776 Robux'], 5),
+    f('9:20', 'Revenu total de 13 483 776 Robux en un an', ['13 483 776 Robux'], 4),
+    f('5:22', 'Durée moyenne de jeu de 29,6 min', ['29,6 min'], 5),
+  ];
+  const sp = splitFigures([...many, ...extra], 14, tables);
+  check(sp.main.length === 14 && sp.main.length + sp.rest.length === many.length + 1, `splitFigures : 14 lignes au plus, le reste à part, doublon et détail « solde » retirés (${sp.main.length} + ${sp.rest.length})`);
+  check(!sp.main.concat(sp.rest).some((x) => /Solde/.test(x.fait) || x.t === '9:20' || /29,6/.test(x.valeurs.join())), 'splitFigures : ni solde, ni doublon, ni chiffre déjà dans le tableau recopié');
+  check(sp.main.some((x) => x.t === '9:00') && sp.main.every((x, i) => i === 0 || x.sec >= sp.main[i - 1].sec), 'splitFigures : le plus important gardé, ordre de la vidéo');
+  const burst = Array.from({ length: 8 }, (_, i) => f(`2:0${i}`, `Résultat numéro ${i} de la première campagne`, [`${100 + i} clics`], 5));
+  const sb = splitFigures([...burst, f('6:15', 'Pic de 15,3 mille joueurs lors de la mise à jour', ['15,3 mille'], 5)], 14, []);
+  check(sb.main.filter((x) => x.sec >= 120 && x.sec < 128).length === 3 && sb.main.some((x) => x.t === '6:15') && sb.rest.length === 5, `splitFigures : 3 lignes au plus par fenêtre de 20 s, le surplus dans « Tous les chiffres » (${sb.main.length} + ${sb.rest.length})`);
+  const drop = parseScreenTables([{ time: 265, text: 'Texte :\n| Indicateur | Valeur | Variation | 50th |\n|---|---|---|---|\n| Day 1 retention | 12.75% | ↓ 872% | 6.69% |' }]);
+  check(drop.length === 1 && drop[0].notes.some((n) => /baisse ne peut pas dépasser 100/.test(n)) && drop[0].lines.some((l) => l.includes('↓ 872%')), 'parseScreenTables : « ↓ 872% » recopié tel quel mais signalé comme douteux (une baisse ne dépasse pas 100 %)');
+  const ficheTables = assembleFiche({ summary: '- a', actions: '- [ ] Régler x [1:00]', prudence: '- p', facts: [...many, ...extra], tables });
+  check(ficheTables.includes('### Tableaux lus à l’écran') && ficheTables.includes('<details>') && ficheTables.includes(`Tous les chiffres (${sp.rest.length} de plus)`) && ficheTables.lastIndexOf('<details>') > ficheTables.indexOf('## Passages sources'), 'assembleFiche : tableaux d’écran recopiés, « Tous les chiffres » repliés en fin de fiche');
+  check(!assembleFiche({ summary: '- a', actions: '- b', prudence: '- p', facts: [f('1:00', 'Total de 100 joueurs', ['100 joueurs'], 5)] }).includes('<details>'), 'assembleFiche : pas de bloc « Tous les chiffres » quand tout tient');
+
+  // Prudence : sans doublon
+  const dd = dedupeBullets('- **Sponsor Meshy** : outil promu, avantage reçu [8:00]\n- **Titre** : promesse gonflée [0:10]\n- **Meshy** : le sponsor offre des crédits gratuits à l’auteur [8:30]\n- **Biais du survivant** : un seul succès montré [9:00]\n- **Affirmation non prouvée** : la plateforme pousse les jeux qui se mettent à jour [7:00]');
+  check(dd.text.split('\n').length === 4 && dd.dropped.length === 1 && /Sponsor Meshy/.test(dd.text) && !/offre des crédits/.test(dd.text), 'dedupeBullets : sponsor cité une seule fois');
+  check(dedupeBullets('- **Titre** : a [0:10]\n- **Titre** : b autre chose [0:20]\n- Autre point', ['titre']).text === '- Autre point', 'dedupeBullets : rubrique « titre » retirée quand le code l’écrit');
+
+  // Titre : puce calculée
+  const money = [f('9:00', 'Total gagné de 13,483,776 Robux', ['13,483,776 Robux'], 5), f('9:10', 'Conversion : environ 51,000 $ au total', ['51,000 $'], 5)];
+  const claim = titleClaimLine('I made $10M with Robux in one year', money);
+  check(!!claim && claim.includes('13 483 776') && claim.includes('51 000') && claim.includes('[9:00]') && claim.includes('[9:10]'), `titleClaimLine : titre, Robux et dollars avec leurs chiffres exacts (${claim?.slice(0, 140)})`);
+  check(titleClaimLine('How I made my first game', money) === null && titleClaimLine('I made $10M', [f('1:00', 'Fait', ['5'], 3)]) === null, 'titleClaimLine : rien sans titre ambigu ni totaux dans les faits');
+
+  // finalizeParts : tout ensemble
+  const fin = finalizeParts(
+    {
+      answer: 'Oui, utile : la durée de 29,6 min est inférieure à la moyenne de 20,4 min [5:22].',
+      summary: '- Revenu de 134,1 $ par payant [5:22]',
+      actions: '### Pub\n- [ ] Régler l’objectif Plays avec 8 crédits par jour [1:00]\n- [ ] Le jeu a eu 15 300 joueurs [2:00]',
+      prudence: '- **Sponsor Meshy** : outil promu [8:00]\n- **Meshy** : offre reçue gratuitement par l’auteur [8:30]\n- **Titre** : le titre est confirmé [0:10]',
+    },
+    { title: 'I made $10M with Robux in one year', facts: [...facts, ...money], corpus: voice },
+  );
+  check(!/inférieure/.test(fin.parts.answer ?? '') && !/134,1 \$/.test(fin.parts.summary ?? '') && !/Le jeu a eu/.test(fin.parts.actions ?? '') && (fin.parts.prudence ?? '').match(/Meshy/g)?.length === 1 && !/est confirmé/.test(fin.parts.prudence ?? '') && fin.notes.length >= 3, `finalizeParts : comparaison, unité inventée, constat dans les actions, doublon et titre traités (${fin.notes.length} notes)`);
+  const finFallback = finalizeParts({ actions: '- [ ] Le jeu a eu 15 300 joueurs [2:00]' }, { title: 'T', facts, corpus: '' });
+  check(/Choisir comme objectif/.test(finFallback.parts.actions ?? ''), 'finalizeParts : aucune action valable → actions de secours tirées des faits');
+
+  // Consignes : génériques, sections selon la part
+  const p1 = extractPrompt({ title: 'T', channel: '', duration: 300 }, { start: 0, end: 100, paragraphs: [{ t: 0, end: 10, text: 'texte' }] } as never, []);
+  check(!/Meshy|Bloons|263|Fisch|Pop a Balloon|Creator Rewards|admin abuse/i.test(p1 + EXTRACT_SYSTEM + SYNTH_SYSTEM), 'consignes envoyées au modèle : génériques, aucune mention d’une vidéo précise');
+  const meta = { title: 'T', channel: 'C', duration: 100, description: '' };
+  const pa = synthesisPrompt({ meta, facts, demande: 'est-ce utile ?' }, 'a');
+  const pb = synthesisPrompt({ meta, facts, demande: 'est-ce utile ?' }, 'b');
+  check(pa.includes('## Actions par étape') && pa.includes('## Prudence') && !pa.includes('## En 5 lignes') && !pa.includes('## Réponse à ta demande'), 'synthesisPrompt (part a) : actions et prudence seulement');
+  check(pb.includes('## En 5 lignes') && pb.includes('## Réponse à ta demande') && !pb.includes('## Actions par étape') && !pb.includes('## Prudence'), 'synthesisPrompt (part b) : réponse et 5 lignes seulement');
+  check(FACTS_VERSION >= 5 && FICHE_VERSION >= 6 && FRAMES_VERSION >= 6, 'versions : faits, fiche et images invalidés par les nouvelles consignes');
 }
 
 // ---------- Outil MCP analyser_video ----------

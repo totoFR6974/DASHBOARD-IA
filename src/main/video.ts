@@ -36,6 +36,7 @@ import {
   fallbackQueries,
   FICHE_VERSION,
   type FicheSections,
+  finalizeParts,
   fitFacts,
   groundProject,
   mergeNoteHits,
@@ -48,6 +49,7 @@ import {
   parseSynthesis,
   projectPrompt,
   screenCueScore,
+  sanitizeFacts,
   type ScreenText,
   selectFacts,
   SYNTH_PREDICT,
@@ -55,9 +57,11 @@ import {
   SYNTH_SYSTEM,
   synthesisPrompt,
   type SynthesisParts,
+  type SynthPart,
   toolSummary,
   ungroundedNumbers,
 } from './video-facts';
+import { parseScreenTables, repairScreenText, titleClaimLine } from './video-checks';
 
 export { formatTime, parseTimestamp, timeLink, youtubeId };
 
@@ -70,7 +74,7 @@ export const WHISPER_CHUNK_SECONDS = 300;
 /** Seuil de détection de changement de scène (ffmpeg, 0 à 1). */
 export const SCENE_THRESHOLD = 0.3;
 /** Version du format des images clés et de leur lecture (consigne vision comprise) : la changer invalide le cache des images. */
-export const FRAMES_VERSION = 5;
+export const FRAMES_VERSION = 6;
 /** Largeur des images clés (pixels) : assez grande pour lire un tableau de statistiques. */
 export const FRAME_WIDTH = 1280;
 /** Hauteur maximale de la vidéo téléchargée pour en tirer des images (pixels). */
@@ -230,6 +234,8 @@ export interface AnalyzeOptions {
   notes?: NotesSearch;
   /** Réflexion (think) pour la passe 2. Faux par défaut (voir l'évaluation : plus lent, pas meilleur). */
   think?: boolean;
+  /** Passe 2 en deux appels (a : actions et prudence ; b : réponse et 5 lignes) au lieu d'un seul (évaluation). */
+  split?: boolean;
   /** Surcharges (évaluation) : modèle de la passe 1 et de la passe 2. */
   factsModel?: string;
   synthesisModel?: string;
@@ -625,7 +631,12 @@ export function hasScreenText(description: string | undefined): boolean {
 export function screensIn(frames: FrameInfo[], from: number, to: number): ScreenText[] {
   return frames
     .filter((f) => f.time >= from && f.time < to && hasScreenText(f.description))
-    .map((f) => ({ time: f.time, text: (f.description ?? '').slice(0, 1500) }));
+    .map((f) => ({ time: f.time, text: repairScreenText(f.description ?? '').slice(0, 1500) }));
+}
+
+/** Tous les écrans lus (texte corrigé des symboles monétaires inventés), dans l'ordre de la vidéo. */
+export function allScreens(frames: FrameInfo[]): ScreenText[] {
+  return frames.filter((f) => hasScreenText(f.description)).map((f) => ({ time: f.time, text: f.description ?? '' })).sort((a, b) => a.time - b.time);
 }
 
 /** Images à joindre à la fiche : celles qui tombent près des faits les plus importants, à écran lisible d'abord (6 au plus). */
@@ -692,7 +703,7 @@ export function renderFiche(d: FicheData): string {
       const link = timeLink(meta.source, f.time);
       lines.push(`### ${link ? `[${formatTime(f.time)}](${link})` : formatTime(f.time)}`, '');
       if (d.embedImages !== false) lines.push(`![image à ${formatTime(f.time)}](${f.file})`, '');
-      if (f.description) lines.push(f.description.trim(), '');
+      if (f.description) lines.push(repairScreenText(f.description).trim(), '');
     }
   }
   lines.push('', '---', `Transcription complète : [transcription.md](transcription.md)`, '');
@@ -1046,21 +1057,30 @@ export class VideoAnalyzer {
       check();
 
       // Passe 2 : filtre, classement par étape, rédaction
-      const selected = selectFacts(facts);
+      // Les écrans lus (symbole monétaire inventé retiré) et le texte de la vidéo sont la seule source des unités permises.
+      const screens = wantImages ? allScreens(frames.items) : [];
+      const corpus = [meta.title, meta.description, transcriptLines(transcript.paragraphs), ...screens.map((s) => repairScreenText(s.text))].join('\n');
+      const selected = sanitizeFacts(selectFacts(facts), corpus);
       if (!selected.length) warnings.push('aucun fait d’importance suffisante n’a été relevé dans cette vidéo.');
-      const parts = await this.synthesize(ctx, synthModel, meta, selected, demande, opts.think === true);
+      const rawParts = await this.synthesize(ctx, synthModel, meta, selected, demande, opts.think === true, opts.split === true);
       check();
       const project = opts.notes ? await this.projectSection(ctx, synthModel, selected, demande, opts.notes) : undefined;
       check();
 
       // Vérification : un chiffre de la synthèse absent de la vidéo est probablement calculé (ou inventé) par le modèle.
       const known = [meta.title, meta.description, transcriptLines(transcript.paragraphs), ...frames.items.map((f) => f.description ?? ''), ...facts.map(factLine)];
-      const odd = ungroundedNumbers([parts.answer, parts.summary, parts.actions, parts.prudence].filter(Boolean).join('\n'), known);
+      const odd = ungroundedNumbers([rawParts.answer, rawParts.summary, rawParts.actions, rawParts.prudence].filter(Boolean).join('\n'), known);
       if (odd.length) warnings.push(`chiffres de la synthèse introuvables dans la vidéo (calcul du modèle ?), à vérifier : ${odd.slice(0, 8).join(', ')}.`);
+
+      // Garde-fous du code : comparaisons, unités inventées, actions à l'infinitif, doublons de prudence, puce « titre » calculée.
+      const fin = finalizeParts(rawParts, { title: meta.title, facts: selected, corpus });
+      const parts = fin.parts;
+      for (const n of fin.notes) onProgress({ stage: 'fiche', message: `Garde-fou : ${n}`, log: true });
 
       // 6. Fiche
       onProgress({ stage: 'fiche', message: 'Écriture de la fiche…' });
-      const sections: FicheSections = { ...parts, facts: selected, ...(project ? { project } : {}) };
+      const tables = parseScreenTables(screens);
+      const sections: FicheSections = { ...parts, facts: selected, tables, ...(project ? { project } : {}) };
       const images = wantImages ? pickFicheImages(frames.items, selected) : [];
       const fiche = renderFiche({ meta, demande, transcript, body: assembleFiche(sections), images, warnings });
       const summary = clipSummary(toolSummary(sections));
@@ -1407,7 +1427,8 @@ export class VideoAnalyzer {
         `Ta tâche : RECOPIER le texte visible à l'écran, pas le décrire.\n` +
         `- Écris d'abord « Type : » et deux ou trois mots (ex. tableau de statistiques, réglages, jeu, personne, diapositive).\n` +
         `- Puis « Texte : » et recopie TEXTUELLEMENT tout ce qui est lisible : titres, noms d'indicateurs, valeurs, unités, pourcentages, montants, dates, légendes, boutons, y compris les valeurs de comparaison (flèches, +/- , moyennes).\n` +
-        `- Si c'est un tableau ou une liste d'indicateurs, recopie-le en tableau Markdown avec les colonnes telles qu'affichées (« | Indicateur | Valeur | … »).\n` +
+        `- Si c'est un tableau ou une liste d'indicateurs, recopie-le EN ENTIER en tableau Markdown : toutes les colonnes et toutes les lignes, avec les en-têtes exacts affichés (sans les traduire ni en inventer), valeurs et unités comme à l'écran.\n` +
+        `- N'ajoute JAMAIS un symbole monétaire ($, €) ni une unité qui n'est pas lisible : une icône de monnaie de jeu (pièce, gemme, Robux) n'est pas un « $ » ; recopie le nombre seul. Une valeur sans unité à l'écran reste sans unité.\n` +
         `- Un mot ou un chiffre illisible : écris « ? » à sa place, ne le devine pas.\n` +
         `- S'il n'y a aucun texte utile : « Texte : aucun ». Ne décris ni les personnes, ni les couleurs, ni le décor.`;
       let b64: string;
@@ -1486,7 +1507,7 @@ export class VideoAnalyzer {
 
   // ---------- 6. Passe 2 : synthèse ----------
 
-  private async synthesize(ctx: Ctx, model: string, meta: VideoMeta, facts: Fact[], demande: string | undefined, think: boolean): Promise<SynthesisParts> {
+  private async synthesize(ctx: Ctx, model: string, meta: VideoMeta, facts: Fact[], demande: string | undefined, think: boolean, split = false): Promise<SynthesisParts> {
     const predict = think ? SYNTH_PREDICT_THINK : SYNTH_PREDICT;
     const budget = Math.max(3000, (this.numCtxFor(ctx, model) - 2500 - predict) * 3);
     const fit = fitFacts(facts, budget);
@@ -1494,13 +1515,23 @@ export class VideoAnalyzer {
     const fallback = fallbackParts(fit.facts);
     if (!fit.facts.length) return fallback;
     ctx.onProgress({ stage: 'synthese', message: demande ? 'Rédaction de la réponse et de la fiche…' : 'Rédaction de la fiche…' });
-    const prompt = synthesisPrompt({ meta, facts: fit.facts, demande });
-    let parts: SynthesisParts = {};
-    for (let attempt = 0; attempt < 2; attempt++) {
-      const r = await this.llm(ctx, { stage: 'synthese', pass: 'passe 2 (synthèse)', label: `synthèse${attempt ? ' (2e essai)' : ''}${think ? ' avec réflexion' : ''}`, model, system: SYNTH_SYSTEM, prompt, think, numPredict: predict, temperature: attempt ? 0.1 : 0.3, timeoutMs: 20 * 60_000 });
-      parts = parseSynthesis(r.text);
-      if (parts.summary && parts.actions && parts.prudence && (!demande || parts.answer)) break;
-    }
+    const titleClaim = !!titleClaimLine(meta.title, fit.facts);
+    const call = async (part: SynthPart, ok: (p: SynthesisParts) => boolean): Promise<SynthesisParts> => {
+      const prompt = synthesisPrompt({ meta, facts: fit.facts, demande, titleClaim }, part);
+      let got: SynthesisParts = {};
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const r = await this.llm(ctx, { stage: 'synthese', pass: 'passe 2 (synthèse)', label: `synthèse${part === 'all' ? '' : ` ${part}`}${attempt ? ' (2e essai)' : ''}${think ? ' avec réflexion' : ''}`, model, system: SYNTH_SYSTEM, prompt, think, numPredict: predict, temperature: attempt ? 0.1 : 0.3, timeoutMs: 20 * 60_000 });
+        got = parseSynthesis(r.text);
+        if (ok(got)) break;
+      }
+      return got;
+    };
+    let parts: SynthesisParts;
+    if (split) {
+      const a = await call('a', (p) => !!(p.actions && p.prudence));
+      const b = await call('b', (p) => !!(p.summary && (!demande || p.answer)));
+      parts = { ...b, actions: a.actions, prudence: a.prudence };
+    } else parts = await call('all', (p) => !!(p.summary && p.actions && p.prudence && (!demande || p.answer)));
     const missing: string[] = [];
     if (!parts.summary) (parts.summary = fallback.summary), missing.push('En 5 lignes');
     if (!parts.actions) (parts.actions = fallback.actions), missing.push('Actions par étape');

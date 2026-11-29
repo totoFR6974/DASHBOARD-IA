@@ -7,13 +7,14 @@
 //            ils ne peuvent donc ni inventer ni arrondir un chiffre.
 import { formatTime, parseTimestamp } from './video-time';
 import type { Paragraph, VideoMeta } from './video';
+import { cleanFactText, dedupeBullets, filterActions, isDetailFact, numberTokens, parseScreenTables, renderScreenTable, sameFigure, sanitizeComparisons, stripInventedCurrency, tableNumbers, titleClaimLine, type ScreenTable } from './video-checks';
 
 // ---------- Réglages ----------
 
 /** Version du format des faits ET de leurs consignes : la changer invalide le cache des faits (facts.json). */
-export const FACTS_VERSION = 4;
+export const FACTS_VERSION = 7;
 /** Version de la fiche : une fiche d’une version plus ancienne n’est plus reprise du cache (elle est recalculée). À augmenter aussi quand FACTS_VERSION, FRAMES_VERSION ou les consignes de la passe 2 changent. */
-export const FICHE_VERSION = 5;
+export const FICHE_VERSION = 6;
 /** Importance minimale (1 à 5) des faits gardés pour la fiche. */
 export const MIN_IMPORTANCE = 3;
 /** Durée visée d'un morceau de la passe 1 : de 3 à 5 minutes (secondes). */
@@ -25,6 +26,8 @@ export const CHAPTER_MIN_SECONDS = 60;
 export const CHUNK_MAX_CHARS = 9000;
 /** Contextes essayés dans l'ordre (tokens) : le premier qui tient dans la mémoire vidéo est gardé. */
 export const CTX_LEVELS = [16384, 12288, 8192, 4096];
+/** Nombre de lignes du tableau « Indicateurs et valeurs » de la fiche ; le reste va dans le bloc repliable « Tous les chiffres ». */
+export const MAX_KEY_FIGURES = 14;
 /** Longueur maximale de la réponse de chaque appel (tokens, num_predict). */
 export const FACTS_PREDICT = 3000;
 export const SYNTH_PREDICT = 3500;
@@ -195,7 +198,9 @@ function jaccard(a: Set<string>, b: Set<string>): number {
 
 /** Les nombres d'un texte, sans séparateurs (« 13,483 » → « 13483 »). */
 export function numberKeys(s: string): string[] {
-  return [...new Set((s.match(/\d[\d.,]*\d|\d/g) ?? []).map((n) => n.replace(/[.,]/g, '')))];
+  // « 1 300 » (espace simple ou insécable) et « 1,300 » désignent le même nombre.
+  const t = s.replace(/(\d)[   ](?=\d{3}(?!\d))/g, '$1');
+  return [...new Set((t.match(/\d[\d.,]*\d|\d/g) ?? []).map((n) => n.replace(/[.,]/g, '')))];
 }
 
 const factNumbers = (f: Fact): string[] => numberKeys(`${f.valeurs.join(' ')} ${f.fait}`);
@@ -230,9 +235,24 @@ export function dedupeFacts(facts: Fact[]): Fact[] {
   return kept;
 }
 
-/** Faits d'importance ≥ `min`, sans doublon, dans l'ordre de la vidéo. */
+/** Un fait dont la phrase compare deux nombres (« supérieur à la moyenne de… ») perd sa comparaison : seules les valeurs restent. */
+export const cleanFact = (f: Fact): Fact => {
+  const fait = cleanFactText(f.fait);
+  return fait === f.fait ? f : { ...f, fait };
+};
+
+/** Faits d'importance ≥ `min`, comparaisons du modèle retirées, sans doublon, dans l'ordre de la vidéo. */
 export function selectFacts(facts: Fact[], min = MIN_IMPORTANCE): Fact[] {
-  return dedupeFacts(facts.filter((f) => f.importance >= min)).sort((a, b) => a.sec - b.sec);
+  return dedupeFacts(facts.filter((f) => f.importance >= min).map(cleanFact)).sort((a, b) => a.sec - b.sec);
+}
+
+/** Retire des faits (texte et valeurs) toute monnaie réelle ($, €, dollars) que la source (voix, écrans) n'écrit jamais avec ce nombre. */
+export function sanitizeFacts(facts: Fact[], corpus: string): Fact[] {
+  return facts.map((f) => {
+    const fait = stripInventedCurrency(f.fait, corpus).text;
+    const valeurs = f.valeurs.map((v) => stripInventedCurrency(v, corpus).text);
+    return fait === f.fait && valeurs.every((v, i) => v === f.valeurs[i]) ? f : { ...f, fait, valeurs };
+  });
 }
 
 // ---------- Découpage en morceaux ----------
@@ -336,6 +356,8 @@ export const SYSTEM_RULES = [
   "Ignore les introductions, les remerciements, les appels à s'abonner et les anecdotes sans leçon.",
   'Ne rien inventer : écris « non précisé » quand un chiffre est flou ou absent.',
   'Ne calcule jamais toi-même une conversion ou un total : recopie ceux que la vidéo donne ; sinon « non précisé ».',
+  'Ne compare jamais deux nombres (« supérieur à », « inférieur à », « au-dessus de la moyenne ») : donne chaque valeur seule avec son repère tel qu’il est écrit ; le programme fait les comparaisons.',
+  'N’ajoute jamais une unité ou un symbole ($, €, %, min) qui n’est pas écrit ou dit dans la source : un nombre sans unité reste sans unité ; une monnaie de jeu (Robux, pièces) n’est pas une monnaie réelle.',
   'Phrases génériques interdites (« persévérer », « tester », « faire de la pub »…) : chaque phrase doit contenir un élément propre à CETTE vidéo (un chiffre, un nom, un réglage, un exemple de la vidéo).',
   'Tout est rédigé en français ; les noms propres, les noms de jeux et les termes de l’interface restent tels quels.',
 ].join('\n- ');
@@ -364,10 +386,14 @@ export function extractPrompt(meta: Pick<VideoMeta, 'title' | 'channel' | 'durat
     '- Un chiffre n’a de valeur que relié à son sujet : « 15,3 mille joueurs » devient « pic de 15,3 mille joueurs lors de la mise à jour, dû à l’abus d’admin », pas un fait vide.',
     '- Une règle de fonctionnement de la plateforme (ce qui compte ou ne compte pas, comment le jeu est promu ou non), un réglage de publicité (objectif, budget, durée, ciblage, taux de conversion), un mécanisme qui a multiplié les joueurs ou les revenus : toujours importance 5.',
     '- Signale en « avertissement » tout passage de sponsor ou de promotion (outil, code, lien) et toute affirmation causale non démontrée.',
-    '- Les blocs « ÉCRAN » sont du texte recopié depuis l’image à cet instant (tableaux de statistiques, réglages) : UN fait par indicateur ou réglage (nom + valeur exacte, y compris les repères de comparaison : moyenne, 50e / 90e percentile, benchmark du genre), avec l’horodatage de l’écran. Un « ? » est illisible : n’invente pas le chiffre. Un écran de réglages ou de statistiques que la voix commente est de l’importance 5.',
+    '- Les blocs « ÉCRAN » sont du texte recopié depuis l’image à cet instant (tableaux de statistiques, réglages) : UN fait par réglage ou montant affiché (nom + valeur exacte), avec l’horodatage de l’écran. Un « ? » est illisible : n’invente pas le chiffre. Un écran de réglages que la voix commente est de l’importance 5. Les TABLEAUX de statistiques (une ligne par indicateur : valeur, variation, repères de comparaison) sont recopiés tels quels par le programme dans la fiche : n’en fais PAS un fait par ligne ; extrais seulement ce que la voix en dit (définition d’un indicateur, règle de la plateforme, seuil, conséquence, conseil).',
     '- Ignore le texte de l’interface INTERNE d’un jeu (boutiques, inventaire, scores, boutons) et les écrans sans rapport avec ce que dit la voix : ce n’est pas une donnée de la vidéo.',
     '- Une promesse ou un chiffre énoncé en introduction (titre, « je suis devenu… ») sans être démontré est un « avertissement », importance 3 au plus ; le chiffre démontré plus loin (écran, calcul, total) est le fait important.',
-    '- Pas plus de 20 faits ; aucun fait si le passage n’en contient pas : {"faits":[]}. Réponds uniquement avec le JSON.',
+    '- Une RÈGLE ou un CONSEIL prononcé (« il faut… », « ne fais pas… avant de… », « la règle est que… », « ça ne compte que si… », « n’investis pas tant que… ») est TOUJOURS un fait à part, de type conseil ou avertissement, importance 5, avec sa condition et son seuil exacts dans "valeurs" (durée minimale, nombre, délai). Même chose pour la DÉFINITION d’un indicateur qui contient un seuil (« le pourcentage de joueurs qui … pendant au moins N minutes ») : fait à part, seuil exact dans "valeurs". Ne le fonds pas dans un fait voisin.',
+    '- Un fait par sujet nommé : chaque événement ou levier qui a fait varier l’audience ou les revenus (avec le chiffre qu’il a produit), chaque source de trafic citée (créateurs de contenu, partenaires, réseaux), le rythme de publication ou de mise à jour, les jours ou périodes à forte audience, chaque programme de revenus ou de récompenses de la plateforme avec son NOM exact et son montant, chaque coût ou investissement chiffré.',
+    '- Le nom exact d’un programme, d’un outil, d’un événement ou d’un indicateur est écrit tel que dit ou lu (« Nom du programme »), jamais remplacé par une description vague.',
+    '- Ne compare jamais deux chiffres dans "fait" : donne la valeur et son repère (« médiane 20,4 min ») sans dire « supérieur » ou « inférieur ». N’ajoute jamais $, € ni une autre unité qui n’est pas dans le texte ou sur l’écran.',
+    '- Pas plus de 24 faits ; aucun fait si le passage n’en contient pas : {"faits":[]}. Réponds uniquement avec le JSON.',
   ];
   if (chunk.lead) lines.push('', `(Fin du passage précédent, pour le contexte seulement — n’en extrais rien : [${formatTime(chunk.lead.t)}] ${chunk.lead.text})`);
   lines.push('', 'Texte horodaté :', chunkText(chunk));
@@ -412,39 +438,51 @@ export interface SynthesisInput {
   meta: Pick<VideoMeta, 'title' | 'channel' | 'duration' | 'description'>;
   facts: Fact[];
   demande?: string;
+  /** Vrai quand le programme écrit lui-même la puce « titre » de Prudence (le modèle ne doit pas la faire). */
+  titleClaim?: boolean;
 }
 
+/** Part de la passe 2 : tout en un appel, ou deux appels (a = actions et prudence ; b = réponse et 5 lignes). */
+export type SynthPart = 'all' | 'a' | 'b';
+
 /** Prompt de la passe 2 : range les faits par étape et rédige les sections écrites par le modèle (les tableaux sont faits par le code). */
-export function synthesisPrompt(i: SynthesisInput): string {
+export function synthesisPrompt(i: SynthesisInput, part: SynthPart = 'all'): string {
   const desc = i.meta.description.replace(/\s+/g, ' ').trim().slice(0, 700);
+  const withTop = part !== 'a';
+  const withBody = part !== 'b';
   const lines = [
     `Vidéo : « ${i.meta.title} »${i.meta.channel ? ` (${i.meta.channel})` : ''}, durée ${formatTime(i.meta.duration)}.`,
-    /\$|€|dollars?|euros?/i.test(i.meta.title) && /robux|coins?|gems?|gold/i.test(i.meta.title)
-      ? 'Attention au titre : il mêle une monnaie réelle ($, €) et une monnaie de jeu. Vérifie laquelle des deux est annoncée et compare-la au montant réellement obtenu dans les faits (avec la conversion donnée dans la vidéo).'
-      : '',
+    i.titleClaim ? 'Le titre mêle une monnaie réelle et une monnaie de jeu : le programme écrit lui-même la comparaison du titre avec les montants obtenus. N’écris AUCUNE puce sur le titre.' : '',
     desc ? `Description publiée avec la vidéo (cherche-y sponsors, liens d’affiliation, offres) : « ${desc} »` : '',
     i.demande ? `Demande de l’utilisateur : « ${i.demande} »` : '',
     '',
     `FAITS extraits de la vidéo (déjà filtrés et sans doublon ; [m:ss] = horodatage ; entre parenthèses : type et importance)${i.facts.some((f) => f.etape) ? ', rangés par étape' : ''} :`,
     ...factsByStage(i.facts),
     '',
-    'Écris EXACTEMENT les sections Markdown suivantes, dans cet ordre, et rien d’autre (les chiffres clés et les passages sources sont ajoutés automatiquement : ne les écris pas) :',
-    ...(i.demande ? ['## Réponse à ta demande', '(réponse directe à la demande, uniquement à partir des faits, avec valeurs exactes et [m:ss] ; si les faits n’y répondent pas, dis précisément ce qui manque)', ''] : []),
-    '## En 5 lignes',
-    '(5 puces au plus : la leçon principale de la vidéo, avec ses chiffres exacts et leur [m:ss])',
-    '',
-    '## Actions par étape',
-    `(sous-titres ### choisis parmi : ${STAGES.join(', ')} — dans cet ordre, en omettant l’étape sans fait ; sous chaque étape, des cases à cocher « - [ ] action — comment — valeurs exactes [m:ss] ». Chaque fait d’importance 5 ou 4 doit se retrouver dans une case (regroupe ceux d’un même sujet dans une seule case, sans perdre une valeur) ; ignore les détails d’outil de faible importance. Étapes : Concept = d’où vient l’idée et comment la valider ; Développement = outils, durée, coût de production ; Lancement = bugs, rétention, événements, indicateurs que la plateforme mesure ; Pub = réglages et coûts de publicité ; Mises à jour = rythme, événements, mécanisme qui multiplie les joueurs ; Revenus = montants, coûts, conversions.)`,
-    '',
-    '## Prudence',
-    '(puces ; chacune cite un élément précis de CETTE vidéo avec son [m:ss] quand il existe :',
-    '  • sponsors, publicités, liens d’affiliation : nom exact et où on le voit ;',
-    '  • titre exagéré : recopie la promesse du titre, puis compare-la au montant réellement donné dans les faits. Une monnaie de jeu (Robux) n’est PAS des dollars : si le titre parle de dollars ou de millions, dis quelle somme réelle la vidéo donne (en Robux ET en dollars, avec les valeurs exactes) et ce que cela change (écart, délai plus long ou plus court que le titre). N’écris jamais que le titre est « confirmé » sans avoir fait cette comparaison ;',
-    '  • biais du survivant : un seul succès est montré comme reproductible ; dis ce que la vidéo ne dit pas (nombre d’essais ratés, chance, audience ou budget de départ, temps passé) ;',
-    '  • affirmations non prouvées : cite chaque affirmation causale présentée comme une règle (« X fait augmenter Y », « les jeux sont poussés parce que… ») sans mesure ni source dans la vidéo, et dis ce qui manque pour la croire ;',
-    '  • sponsor : si un outil ou une offre est promu, dis qu’un avantage a été reçu (« ils m’ont donné… ») quand les faits le disent.)',
-    '',
-    'Rappel : utilise uniquement les faits ci-dessus et la description ; reprends les valeurs exactement ; aucune phrase générique ; « non précisé » quand une valeur manque ; ne dis jamais d’une affirmation qu’elle est vérifiée si la vidéo n’en donne aucune preuve.',
+    `Écris EXACTEMENT les sections Markdown suivantes, dans cet ordre, et rien d’autre (les chiffres clés, les tableaux lus à l’écran et les passages sources sont ajoutés automatiquement : ne les écris pas) :`,
+    ...(withTop && i.demande
+      ? ['## Réponse à ta demande', '(3 à 5 lignes AU PLUS, directes : la première ligne répond (oui, non, en partie) ; les suivantes donnent les 3 ou 4 chiffres exacts qui rendent la vidéo exploitable (réglages, seuils, coûts, repères mesurés à l’écran), chacun avec son [m:ss] ; ne reprends pas comme preuve la promesse du titre ou d’une introduction ; la dernière dit ce qui manque pour trancher, si quelque chose manque. Aucune phrase d’introduction.)', '']
+      : []),
+    ...(withTop ? ['## En 5 lignes', '(exactement 5 puces courtes, une idée distincte chacune, avec ses chiffres exacts et leur [m:ss])', ''] : []),
+    ...(withBody
+      ? [
+          '## Actions par étape',
+          `(sous-titres ### choisis parmi : ${STAGES.join(', ')} — dans cet ordre, en omettant l’étape sans action. Sous chaque étape, des cases à cocher « - [ ] Verbe à l’infinitif … — comment — valeur à saisir ou seuil à respecter [m:ss] ».`,
+          '  • CHAQUE case commence par un verbe à l’infinitif (Lancer, Régler, Vérifier, Attendre, Éviter, Copier…) et vient d’UN fait de type methode, reglage, conseil ou avertissement, dont elle reprend le [m:ss] exact ;',
+          '  • un constat n’est PAS une action : « le jeu a eu… », « la pub a coûté… », « le taux est de… » vont dans les chiffres clés, jamais ici. Un chiffre n’apparaît dans une case que comme valeur à saisir ou seuil à respecter ;',
+          '  • une règle de la plateforme ou un conseil prononcé (« ne fais pas X avant Y », « ça ne compte que si… ») devient une case (« Attendre… », « Ne pas… avant… ») ;',
+          '  • regroupe les faits d’un même sujet dans une seule case sans perdre une valeur ; ignore les détails d’outil. Étapes : Concept = d’où vient l’idée et comment la valider ; Développement = outils, durée, coût de production ; Lancement = bugs, rétention, événements, indicateurs que la plateforme mesure ; Pub = réglages et coûts de publicité ; Mises à jour = rythme, événements, mécanisme qui multiplie les joueurs ; Revenus = montants, coûts, conversions.)',
+          '',
+          '## Prudence',
+          '(6 puces au plus, JAMAIS deux puces sur le même sujet ; chacune cite un élément précis de CETTE vidéo avec son [m:ss] quand il existe :',
+          '  • sponsor, publicité, lien d’affiliation : UNE seule puce par sponsor (nom exact, où on le voit, avantage reçu si les faits le disent) ;',
+          ...(i.titleClaim ? [] : ['  • titre exagéré : recopie la promesse du titre et les montants réellement donnés dans les faits, chacun avec son unité exacte ; une monnaie de jeu n’est pas une monnaie réelle ;']),
+          '  • biais du survivant : un seul succès est montré comme reproductible ; dis ce que la vidéo ne dit pas (nombre d’essais ratés, chance, audience ou budget de départ, temps passé) ;',
+          '  • affirmations non prouvées : cite chaque affirmation causale présentée comme une règle sans mesure ni source dans la vidéo, et dis ce qui manque pour la croire.)',
+          '',
+        ]
+      : []),
+    'Rappel : utilise uniquement les faits ci-dessus et la description ; reprends les valeurs exactement ; ne compare jamais deux nombres entre eux ; n’ajoute aucune unité absente des faits ; aucune phrase générique ; « non précisé » quand une valeur manque ; ne dis jamais d’une affirmation qu’elle est vérifiée si la vidéo n’en donne aucune preuve.',
   ];
   return lines.filter((l, k, a) => !(l === '' && a[k - 1] === '')).join('\n');
 }
@@ -579,11 +617,39 @@ export function parseSynthesis(md: string): SynthesisParts {
 
 const cell = (s: string): string => s.replace(/\|/g, '/').replace(/\s+/g, ' ').trim();
 
-/** Faits chiffrés à mettre dans le tableau : ceux qui ont des valeurs, les plus importants d'abord, puis dans l'ordre de la vidéo. */
-export function keyFigures(facts: Fact[], max = 40): Fact[] {
-  const withValues = facts.filter((f) => f.type !== 'anecdote' && f.valeurs.some((v) => /\d/.test(v)));
-  return [...withValues].sort((a, b) => b.importance - a.importance || a.sec - b.sec).slice(0, max).sort((a, b) => a.sec - b.sec);
+/** Ordre des types dans les chiffres clés, à importance égale : une donnée mesurée avant un réglage, un conseil, un avertissement. */
+const FIGURE_TYPE_RANK: Record<FactType, number> = { chiffre: 0, reglage: 1, methode: 2, conseil: 3, avertissement: 4, anecdote: 5 };
+
+/**
+ * Faits chiffrés : les `max` plus importants (puis par type, puis dans l'ordre de la vidéo) vont dans `main` ; le reste dans `rest`.
+ * Sont retirés : les détails d'interface (solde, nombre de faces…), les faits dont tous les chiffres sont déjà dans un tableau
+ * recopié de l'écran (`tables`), et les doublons (même chiffre dit à deux horodatages : on garde le plus important).
+ */
+export function splitFigures(facts: Fact[], max = MAX_KEY_FIGURES, tables: ScreenTable[] = []): { main: Fact[]; rest: Fact[] } {
+  const inTables = tableNumbers(tables);
+  const candidates = facts
+    .filter((f) => f.type !== 'anecdote' && f.valeurs.some((v) => /\d/.test(v)) && !isDetailFact(f))
+    .filter((f) => {
+      const nums = numberTokens(f.valeurs.join(' '));
+      return !(nums.length && nums.every((n) => inTables.has(n)));
+    })
+    .sort((a, b) => b.importance - a.importance || FIGURE_TYPE_RANK[a.type] - FIGURE_TYPE_RANK[b.type] || a.sec - b.sec);
+  const kept: Fact[] = [];
+  for (const f of candidates) if (!kept.some((k) => sameFigure(k, f))) kept.push(f);
+  // Pas plus de 3 lignes dans une même fenêtre de 20 s (un seul écran ne doit pas remplir tout le tableau) : le surplus passe dans « Tous les chiffres ».
+  const main: Fact[] = [];
+  const rest: Fact[] = [];
+  for (const f of kept) {
+    const crowded = main.filter((m) => Math.abs(m.sec - f.sec) <= 20).length >= 3;
+    if (main.length < max && !crowded) main.push(f);
+    else rest.push(f);
+  }
+  const byTime = (a: Fact, b: Fact): number => a.sec - b.sec;
+  return { main: main.sort(byTime), rest: rest.sort(byTime) };
 }
+
+/** Faits chiffrés à mettre dans le tableau « Indicateurs et valeurs » (voir `splitFigures`). */
+export const keyFigures = (facts: Fact[], max = MAX_KEY_FIGURES, tables: ScreenTable[] = []): Fact[] => splitFigures(facts, max, tables).main;
 
 /** Tableau « indicateur | valeur | horodatage » (le marqueur [m:ss] devient un lien &t= au rendu de la fiche). */
 export function renderKeyFigures(rows: Fact[]): string {
@@ -607,29 +673,79 @@ export interface FicheSections extends SynthesisParts {
   facts: Fact[];
   /** Section « Pour ton projet » : seulement si les notes de l'utilisateur étaient disponibles. */
   project?: string;
+  /** Tableaux de statistiques lus sur les écrans (recopiés tels quels, avec leurs colonnes d'origine). */
+  tables?: ScreenTable[];
 }
 
 /** Les 6 sections imposées (plus « Réponse à ta demande » en tête s'il y a une demande) ; « Pour ton projet » seulement si fournie. */
 export function assembleFiche(s: FicheSections): string {
+  const tables = s.tables ?? [];
+  const { main, rest } = splitFigures(s.facts, MAX_KEY_FIGURES, tables);
   const blocks: string[] = [];
   if (s.answer) blocks.push(`## Réponse à ta demande\n\n${s.answer.trim()}`);
   blocks.push(`## En 5 lignes\n\n${(s.summary ?? '(non produit par le modèle)').trim()}`);
   blocks.push(`## Actions par étape\n\n${(s.actions ?? '(non produit par le modèle)').trim()}`);
-  blocks.push(`## Chiffres clés\n\n${renderKeyFigures(keyFigures(s.facts))}`);
+  const figs: string[] = [];
+  if (tables.length) figs.push('### Tableaux lus à l’écran', ...tables.map(renderScreenTable));
+  figs.push(...(tables.length ? ['### Indicateurs et valeurs'] : []), renderKeyFigures(main));
+  blocks.push(`## Chiffres clés\n\n${figs.join('\n\n')}`);
   blocks.push(`## Prudence\n\n${(s.prudence ?? '(non produit par le modèle)').trim()}`);
   if (s.project) blocks.push(`## Pour ton projet\n\n${s.project.trim()}`);
   blocks.push(`## Passages sources\n\n${sourcePassages(s.facts)}`);
+  if (rest.length) blocks.push(`<details>\n<summary>Tous les chiffres (${rest.length} de plus)</summary>\n\n${renderKeyFigures(rest)}\n\n</details>`);
   return blocks.join('\n\n');
 }
+
+/** Contexte des garde-fous appliqués au texte du modèle (voir `finalizeParts`). */
+export interface FinalizeContext {
+  title: string;
+  facts: Fact[];
+  /** Texte de la vidéo et des écrans : seule source des unités monétaires permises. */
+  corpus: string;
+}
+
+/**
+ * Garde-fous du code sur les sections écrites par le modèle : comparaisons de nombres retirées (seules celles que le code
+ * confirme sont gardées), monnaie réelle inventée retirée, actions limitées aux actions à l'infinitif tirées d'un fait de
+ * méthode / réglage / conseil / avertissement, puces de Prudence sans doublon, puce « titre » calculée par le code.
+ */
+export function finalizeParts(parts: SynthesisParts, ctx: FinalizeContext): { parts: SynthesisParts; notes: string[] } {
+  const notes: string[] = [];
+  const clean = (text: string | undefined, label: string): string | undefined => {
+    if (!text) return text;
+    const cmp = sanitizeComparisons(text);
+    if (cmp.removed.length) notes.push(`${label} : ${cmp.removed.length} comparaison(s) de nombres retirée(s) (non vérifiable ou fausse).`);
+    const cur = stripInventedCurrency(cmp.text, ctx.corpus);
+    if (cur.removed.length) notes.push(`${label} : unité monétaire absente de la source retirée (${cur.removed.slice(0, 3).join(', ')}).`);
+    return cur.text;
+  };
+  const out: SynthesisParts = {};
+  if (parts.answer) out.answer = clean(parts.answer, 'Réponse');
+  if (parts.summary) out.summary = clean(parts.summary, 'En 5 lignes');
+  if (parts.actions) {
+    const f = filterActions(clean(parts.actions, 'Actions') ?? '', ctx.facts);
+    if (f.dropped.length) notes.push(`Actions : ${f.dropped.length} ligne(s) retirée(s) (pas à l’infinitif ou sans fait d’action à l’appui).`);
+    out.actions = f.kept ? f.text : fallbackParts(ctx.facts).actions;
+  }
+  if (parts.prudence) {
+    const claim = titleClaimLine(ctx.title, ctx.facts);
+    const dd = dedupeBullets(clean(parts.prudence, 'Prudence') ?? '', claim ? ['titre'] : []);
+    if (dd.dropped.length) notes.push(`Prudence : ${dd.dropped.length} puce(s) en double retirée(s).`);
+    out.prudence = [claim, dd.text].filter(Boolean).join('\n');
+  } else {
+    const claim = titleClaimLine(ctx.title, ctx.facts);
+    if (claim) out.prudence = claim;
+  }
+  return { parts: out, notes };
+}
+
+/** Tableaux d'écran (colonnes d'origine) des descriptions d'images, prêts pour `assembleFiche`. */
+export const screenTablesOf = (screens: ScreenText[], max = 4): ScreenTable[] => parseScreenTables(screens, max);
 
 /** Résumé court pour Claude : les 5 lignes (ou la réponse) et les chiffres clés principaux. */
 export function toolSummary(s: FicheSections, maxFigures = 8): string {
   const head = (s.answer ? `${s.answer.trim()}\n\n` : '') + (s.summary ?? '').trim();
-  const top = [...s.facts]
-    .filter((f) => f.type !== 'anecdote' && f.valeurs.some((v) => /\d/.test(v)))
-    .sort((a, b) => b.importance - a.importance || a.sec - b.sec)
-    .slice(0, maxFigures)
-    .sort((a, b) => a.sec - b.sec);
+  const top = keyFigures(s.facts, maxFigures);
   const figs = top.map((f) => `- ${f.fait} : ${f.valeurs.join(' ; ')} [${f.t}]`).join('\n');
   return [head, figs ? `Chiffres clés :\n${figs}` : ''].filter(Boolean).join('\n\n').trim();
 }
@@ -668,7 +784,7 @@ export function fallbackParts(facts: Fact[]): Required<Omit<SynthesisParts, 'ans
     return extra.length ? ` (${extra.join(' ; ')})` : '';
   };
   const top = [...facts].sort((a, b) => b.importance - a.importance || a.sec - b.sec).slice(0, 5).sort((a, b) => a.sec - b.sec);
-  const todo = facts.filter((f) => f.type === 'reglage' || f.type === 'methode' || f.type === 'conseil');
+  const todo = facts.filter((f) => (f.type === 'reglage' || f.type === 'methode' || f.type === 'conseil') && !isDetailFact(f));
   const warn = facts.filter((f) => f.type === 'avertissement');
   return {
     summary: top.length ? top.map((f) => `- ${f.fait}${vals(f)} [${f.t}]`).join('\n') : 'Aucun fait exploitable relevé.',
