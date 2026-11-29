@@ -10,18 +10,21 @@
 //   EVAL_VISION_MODEL   modèle vision (défaut : qwen3-vl:8b-instruct ; « none » = pas d'images)
 //   EVAL_FACTS_ONLY=1   s'arrête après la passe 1 (faits) et mesure le RAPPEL : quels faits de la liste de référence sont dans le cache des faits
 //   EVAL_THINK=1        réflexion activée pour la passe 2
+//   EVAL_SYNTH_CLAUDE=1 passe 2 par Claude Haiku (VRAI Claude : consomme le quota ; la passe 1 et les images restent sur Ollama)
 //   EVAL_SPLIT=1        passe 2 en deux appels (a : actions et prudence ; b : réponse et 5 lignes)
 //   EVAL_NOTES_DIR     dossier de notes .md de TEST : active la section « Pour ton projet » (recherche par mots-clés)
 //   EVAL_TOOLS_DIR      dossier des outils (yt-dlp, ffmpeg) ; défaut : <APPDATA>/Hub IA/tools/video (lecture seule)
 //   OLLAMA_URL          défaut http://127.0.0.1:11434
 //   EVAL_OUT            fichier où copier la fiche obtenue
-// Rien n'est écrit hors de HUB_DATA_DIR (et de EVAL_OUT) ; aucun appel à Claude.
+// Rien n'est écrit hors de HUB_DATA_DIR (et de EVAL_OUT) ; aucun appel à Claude, sauf avec EVAL_SYNTH_CLAUDE=1 (passe 2 seulement).
 import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { VideoAnalyzer, type VideoHost, type VideoProgress } from '../src/main/video';
 import { comparisonsIn, startsWithInfinitive } from '../src/main/video-checks';
 import type { NoteHit } from '../src/main/video-facts';
+import { ClaudeProvider } from '../src/main/providers/claude';
+import { claudeSynthesizer } from '../src/main/video-synth-claude';
 import { VideoTools } from '../src/main/video-tools';
 
 const dataDir = process.env.HUB_DATA_DIR;
@@ -40,6 +43,9 @@ const images = visionEnv !== 'none';
 const think = process.env.EVAL_THINK === '1';
 const split = process.env.EVAL_SPLIT === '1';
 const factsOnly = process.env.EVAL_FACTS_ONLY === '1';
+const synthClaude = process.env.EVAL_SYNTH_CLAUDE === '1';
+let claudeCalls = 0;
+const realClaude = claudeSynthesizer(() => new ClaudeProvider(() => ''), () => join(dataDir!, 'workspace'));
 const appData = process.env.APPDATA || join(homedir(), 'AppData', 'Roaming');
 const toolsDir = process.env.EVAL_TOOLS_DIR || join(appData, 'Hub IA', 'tools', 'video');
 
@@ -164,6 +170,17 @@ async function main(): Promise<void> {
     visionModel: async () => (images ? visionEnv : null),
     writerModel: async () => factsModel,
     synthesisModel: async () => synthModel,
+    synthesisClaude: () => synthClaude,
+    // Évaluation : un échec de Claude arrête tout (pas de repli sur Ollama : le GPU est partagé, l'évaluation serait longue).
+    claudeSynthesis: async (req) => {
+      claudeCalls++;
+      try {
+        return await realClaude(req);
+      } catch (err: any) {
+        console.error(`Claude Haiku en échec (appel ${claudeCalls}) : ${err?.message ?? err}`);
+        process.exit(3);
+      }
+    },
     whisperReady: () => false,
     transcribe: async () => {
       throw new Error('Whisper non disponible dans l’évaluation : copie transcript.json dans le dossier de la vidéo.');
@@ -175,7 +192,7 @@ async function main(): Promise<void> {
     if (p.log || p.stage !== lastStage || p.total) console.log(`  [${((Date.now() - t0) / 1000).toFixed(0)} s] ${p.stage} · ${p.message}${p.total ? ` (${p.done ?? 0}/${p.total})` : ''}`);
     lastStage = p.stage;
   };
-  console.log(`Vidéo ${id} · passe 1 : ${factsModel} · passe 2 : ${synthModel}${think ? ' (réflexion)' : ''}${split ? ' (2 appels)' : ''} · vision : ${images ? visionEnv : 'aucune'} · demande : ${demande ?? 'aucune'}`);
+  console.log(`Vidéo ${id} · passe 1 : ${factsModel} · passe 2 : ${synthClaude ? 'Claude Haiku (repli ' + synthModel + ')' : synthModel}${think ? ' (réflexion)' : ''}${split ? ' (2 appels)' : ''} · vision : ${images ? visionEnv : 'aucune'} · demande : ${demande ?? 'aucune'}`);
   const abort = new AbortController();
   const callLog: { label: string; ms: number; prompt: number; out: number }[] = [];
   const baseProgress = onProgress;
@@ -189,13 +206,14 @@ async function main(): Promise<void> {
   const analyzer = new VideoAnalyzer(host);
   let r: Awaited<ReturnType<VideoAnalyzer['analyze']>>;
   try {
-    r = await analyzer.analyze(`https://www.youtube.com/watch?v=${id}`, { demande, images, think, split, notes, factsModel, synthesisModel: synthModel }, abort.signal, progress);
+    r = await analyzer.analyze(`https://www.youtube.com/watch?v=${id}`, { demande, images, think, split, notes, factsModel, synthesisModel: synthModel, synthClaude }, abort.signal, progress);
   } catch (err) {
     if (!(factsOnly && abort.signal.aborted)) throw err;
     reportRecall(callLog, (Date.now() - t0) / 1000);
     return;
   }
   const total = (Date.now() - t0) / 1000;
+  if (synthClaude) console.log(`Appels à Claude Haiku : ${claudeCalls}`);
 
   const md = readFileSync(r.fichePath, 'utf8');
   console.log(`\nFiche : ${r.fichePath} (${md.length} car.) · durée totale ${total.toFixed(0)} s${r.cached ? ' (reprise du cache)' : ''}`);

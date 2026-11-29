@@ -1747,6 +1747,20 @@ export async function smokeFakeClaude(win: BrowserWindow, outDir: string, shot: 
     await wait(500);
   }
 
+  // ---------- Synthèse vidéo par Claude Haiku (option) : appel ponctuel sans outil, passe 2 seulement ----------
+  {
+    const { ClaudeProvider } = await import('./providers/claude');
+    const { claudeSynthesizer } = await import('./video-synth-claude');
+    process.env.HUB_FAKE_CLAUDE_SCENARIO = 'video-synth';
+    const before = readLog().filter((e) => e.event === 'start').length;
+    const synth = claudeSynthesizer(() => new ClaudeProvider(() => ''), () => join(outDir, 'workspace'));
+    const r = await synth({ system: 'Consigne de test', prompt: 'Écris EXACTEMENT les sections demandées.', signal: AbortSignal.timeout(60000), timeoutMs: 60000 });
+    delete process.env.HUB_FAKE_CLAUDE_SCENARIO;
+    const starts = readLog().filter((e) => e.event === 'start').slice(before);
+    const args = starts[0]?.args ?? {};
+    check('VS synthèse Claude Haiku : un appel ponctuel, modèle haiku, sans outil ni MCP ni session gardée, réponse reçue', starts.length === 1 && args.model === 'haiku' && args.tools?.[0] === '' && args.strictMcp === true && args.noPersist === true && /## En 5 lignes/.test(r.text), { n: starts.length, args, text: r.text.slice(0, 80) });
+  }
+
   // ---------- Bilan : aucun faux Claude encore vivant ----------
   // (sessions persistantes : ouvertes jusqu'à l'arrêt du hub — on les ferme comme le ferait l'arrêt)
   await js(`(async () => { for (const c of await window.hub.listConversations()) await window.hub.closeClaudeSession(c.id); })()`);

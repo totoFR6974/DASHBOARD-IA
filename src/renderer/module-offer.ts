@@ -565,10 +565,12 @@ function renderChatOptions(box: HTMLElement, m: ModuleInfo): void {
 async function renderVideoOptions(box: HTMLElement): Promise<void> {
   let installed: string[] = [];
   let chosen = '';
+  let useClaude = false;
   try {
     const [providers, settings] = await Promise.all([deps.hub.listProviders(), deps.hub.getSettings()]);
     installed = (providers.find((p) => p.id === 'ollama')?.models ?? []).filter((n) => !/embed|bge-|minilm/i.test(n));
     chosen = settings.videoSynthesisModel ?? '';
+    useClaude = settings.videoSynthesisClaude === true;
   } catch {
     box.replaceChildren(el('div', { class: 'muted small' }, 'État indisponible.'));
     return;
@@ -587,8 +589,21 @@ async function renderVideoOptions(box: HTMLElement): Promise<void> {
       deps.toast(cleanErr(err));
     }
   });
+  const claudeBox = el('input', { type: 'checkbox', id: 'mod-video-synth-claude' }) as HTMLInputElement;
+  claudeBox.checked = useClaude;
+  claudeBox.addEventListener('change', async () => {
+    try {
+      const cur = await deps.hub.getSettings();
+      await deps.hub.saveSettings({ ...cur, videoSynthesisClaude: claudeBox.checked });
+    } catch (err) {
+      claudeBox.checked = !claudeBox.checked;
+      deps.toast(cleanErr(err));
+    }
+  });
   box.replaceChildren(
     el('label', {}, 'Modèle pour la synthèse vidéo ', select),
+    el('label', { class: 'check' }, claudeBox, ' Synthèse finale par Claude Haiku'),
+    el('p', { class: 'muted small' }, 'Seule la synthèse finale passe par Claude : la passe 1 et la lecture des images restent en local. Cela consomme ton quota Claude ; sans Claude, le modèle ci-dessus prend le relais.'),
     el('p', { class: 'muted small' }, 'L’extraction des faits (passe 1) utilise toujours le modèle de rédaction ; ce choix ne concerne que la synthèse finale (passe 2). Un modèle plus gros donne en général une synthèse plus fine, au prix de la vitesse et de la mémoire vidéo.'),
   );
 }

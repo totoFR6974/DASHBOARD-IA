@@ -396,7 +396,7 @@ export function explainClaudeFailure(text: string, now: Date = new Date()): Erro
  * leurs chemins sont ajoutés à la fin du prompt et leurs dossiers passés en --add-dir (lecture autorisée même en
  * mode « Prudent »).
  */
-export function buildClaudeInvocation(ctx: Pick<RunContext, 'prompt' | 'images' | 'files' | 'model' | 'sessionId' | 'forkSession' | 'systemAppend' | 'effort' | 'mcpConfigPath' | 'allowedTools' | 'addDirs' | 'permission'>): {
+export function buildClaudeInvocation(ctx: Pick<RunContext, 'prompt' | 'images' | 'files' | 'model' | 'sessionId' | 'forkSession' | 'systemAppend' | 'effort' | 'mcpConfigPath' | 'allowedTools' | 'addDirs' | 'permission' | 'noTools'>): {
   args: string[];
   prompt: string;
 } {
@@ -411,6 +411,8 @@ export function buildClaudeInvocation(ctx: Pick<RunContext, 'prompt' | 'images' 
   // Pas de --strict-mcp-config : les serveurs MCP de l'utilisateur (Roblox Studio…) restent disponibles.
   if (ctx.mcpConfigPath) args.push('--mcp-config', ctx.mcpConfigPath);
   if (ctx.allowedTools?.length) args.push('--allowedTools', ...ctx.allowedTools);
+  // Appel ponctuel sans outil : aucun outil intégré, aucun serveur MCP, ni commande ni compétence, rien d'écrit sur disque.
+  if (ctx.noTools) args.push('--tools', '', '--strict-mcp-config', '--disable-slash-commands', '--no-session-persistence');
   const images = (ctx.images ?? []).map((p) => resolve(p));
   const files = (ctx.files ?? []).map((p) => resolve(p));
   const dirs: string[] = [];

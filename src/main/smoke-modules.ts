@@ -112,6 +112,32 @@ export async function smokeModules(win: BrowserWindow, outDir: string, shot: (na
   await shot('modules-3-options-dictee');
   await js(`document.querySelector('#voice-settings .mod-opts-toggle').click()`);
 
+  // 1b. Analyse de vidéos : case « Synthèse finale par Claude Haiku » décochée par défaut, qui se règle (puis remise à zéro).
+  const synth = await js(`(async () => {
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+    const card = document.getElementById('video-settings');
+    if (!card) return { missing: true };
+    card.querySelector('.mod-opts-toggle').click();
+    for (let i = 0; i < 40 && !document.getElementById('mod-video-synth-claude'); i++) await sleep(250);
+    const box = document.getElementById('mod-video-synth-claude');
+    if (!box) return { missing: true };
+    card.scrollIntoView({ block: 'start' });
+    const first = box.checked;
+    const label = box.closest('label')?.textContent?.trim();
+    const help = card.textContent.includes('quota Claude') && card.textContent.includes('restent en local');
+    const before = (await window.hub.getSettings()).videoSynthesisClaude === true;
+    box.click();
+    await sleep(500);
+    const after = (await window.hub.getSettings()).videoSynthesisClaude === true;
+    box.click();
+    await sleep(500);
+    const reset = (await window.hub.getSettings()).videoSynthesisClaude === true;
+    card.querySelector('.mod-opts-toggle').click();
+    return { first, label, help, before, after, reset };
+  })()`);
+  console.log(`Synthèse vidéo par Claude Haiku : ${JSON.stringify(synth)}`);
+  if (synth?.missing || synth?.first || synth?.before || !synth?.after || synth?.reset || synth?.label !== 'Synthèse finale par Claude Haiku' || !synth?.help) throw new Error(`Options vidéo : case « Synthèse finale par Claude Haiku » absente, cochée par défaut ou qui ne se règle pas (${JSON.stringify(synth)})`);
+
   // 2b. Bloc « Ajouter un modèle Ollama » : liste groupée, badge VRAM, champ libre (nom invalide refusé).
   //     Rien n'est téléchargé ici ; l'essai réel d'un tout petit modèle est plus bas (HUB_SMOKE_PULL).
   // Aucune boîte de dialogue ne doit s'ouvrir : ni du système (alert / confirm / prompt bloqueraient le test et

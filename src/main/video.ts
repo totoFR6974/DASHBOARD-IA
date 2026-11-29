@@ -63,6 +63,7 @@ import {
   toolSummary,
   ungroundedNumbers,
 } from './video-facts';
+import { CLAUDE_SYNTH_CACHE_TAG, claudeSynthesisCall, type ClaudeSynth, type ClaudeSynthState } from './video-synth-claude';
 import { parseScreenTables, repairScreenText, titleClaimLine } from './video-checks';
 
 export { formatTime, parseTimestamp, timeLink, youtubeId };
@@ -218,6 +219,9 @@ export interface VideoHost {
   writerModel(): Promise<string | null>;
   /** Modèle choisi pour la synthèse (passe 2) dans les réglages ; null = le modèle de rédaction. */
   synthesisModel?(): Promise<string | null>;
+  /** Réglage « Synthèse finale par Claude Haiku » (désactivé par défaut) et l'appel à Claude qui va avec. */
+  synthesisClaude?(): boolean;
+  claudeSynthesis?: ClaudeSynth;
   /** La transcription locale (Whisper de la dictée) est-elle installée ? */
   whisperReady(): boolean;
   /** Transcrit un morceau d'audio PCM 16 bits, 16 kHz, mono (segments horodatés depuis 0). */
@@ -241,6 +245,8 @@ export interface AnalyzeOptions {
   /** Surcharges (évaluation) : modèle de la passe 1 et de la passe 2. */
   factsModel?: string;
   synthesisModel?: string;
+  /** Surcharge (évaluation, tests) : passe 2 par Claude Haiku ou non ; absent = le réglage du hub. */
+  synthClaude?: boolean;
 }
 
 export type NotesSearch = (queries: string[]) => Promise<NoteHit[]>;
@@ -778,9 +784,9 @@ export function questionKey(demande: string | undefined): string {
 }
 
 /** Nom du fichier de fiche (relatif au dossier de la vidéo) pour une demande, un choix d'images et la section « Pour ton projet ». */
-export function ficheName(demande: string | undefined, images: boolean, projet = false): string {
+export function ficheName(demande: string | undefined, images: boolean, projet = false, synth = ''): string {
   const k = questionKey(demande);
-  return `${k ? `fiche-${k}` : 'fiche'}${images ? '' : '-sans-images'}${projet ? '-projet' : ''}.md`;
+  return `${k ? `fiche-${k}` : 'fiche'}${images ? '' : '-sans-images'}${projet ? '-projet' : ''}${synth ? `-${synth}` : ''}.md`;
 }
 
 function readJson<T>(path: string): T | null {
@@ -985,7 +991,8 @@ export class VideoAnalyzer {
     };
 
     // Fiche déjà faite pour cette demande (et dans ce format) : rien à recalculer.
-    const ficheFile = ficheName(demande, wantImages, withProject);
+    const useClaude = !!this.host.claudeSynthesis && (opts.synthClaude ?? this.host.synthesisClaude?.() ?? false);
+    let ficheFile = ficheName(demande, wantImages, withProject, useClaude ? CLAUDE_SYNTH_CACHE_TAG : '');
     const side = readJson<FicheSidecar>(join(dir, `${ficheFile}.json`));
     const metaCached = readJson<VideoMeta>(join(dir, 'meta.json'));
     if (side && side.version === FICHE_VERSION && metaCached && existsSync(join(dir, ficheFile)) && existsSync(join(dir, 'transcription.md'))) {
@@ -1000,7 +1007,7 @@ export class VideoAnalyzer {
     const ffmpeg = tools.locate('ffmpeg').path!;
     const env = toolEnv(tools);
     const tmp = join(dir, 'tmp');
-    const ctx: Ctx = { input, dir, tmp, ytdlp, ffmpeg, env, signal, onProgress, warnings, levels: new Map(), vramChecked: new Set(), usage: new Map() };
+    const ctx: Ctx = { input, dir, tmp, ytdlp, ffmpeg, env, signal, onProgress, warnings, levels: new Map(), vramChecked: new Set(), usage: new Map(), ...(useClaude ? { claude: { run: this.host.claudeSynthesis!, failed: false } } : {}) };
 
     await this.checkOllama(signal);
     check();
@@ -1066,6 +1073,8 @@ export class VideoAnalyzer {
       if (!selected.length) warnings.push('aucun fait d’importance suffisante n’a été relevé dans cette vidéo.');
       const rawParts = await this.synthesize(ctx, synthModel, meta, selected, demande, opts.think === true, opts.split === true);
       check();
+      // Claude en échec : la fiche vient d'Ollama, elle ne prend pas la place de la fiche « Claude Haiku » en cache.
+      if (ctx.claude?.failed) ficheFile = ficheName(demande, wantImages, withProject);
       const project = opts.notes ? await this.projectSection(ctx, synthModel, selected, demande, opts.notes) : undefined;
       check();
 
@@ -1185,6 +1194,8 @@ export class VideoAnalyzer {
    * baisse), tokens du prompt et de la réponse relevés, troncature probable signalée (prompt ≥ contexte).
    */
   private async llm(ctx: Ctx, o: LlmCall): Promise<{ text: string; promptTokens: number; evalTokens: number; numCtx: number }> {
+    const viaClaude = await claudeSynthesisCall(ctx, o);
+    if (viaClaude) return viaClaude;
     const levels = o.levels ?? CTX_LEVELS;
     const note = (message: string) => ctx.onProgress({ stage: o.stage, message, log: true });
     for (;;) {
@@ -1599,6 +1610,8 @@ interface Ctx {
   /** « modèle@contexte » dont la place en mémoire vidéo a déjà été vérifiée (/api/ps). */
   vramChecked: Set<string>;
   usage: Map<string, PassStat>;
+  /** Passe 2 par Claude Haiku (option) : voir video-synth-claude.ts. */
+  claude?: ClaudeSynthState;
 }
 
 /** Options communes de yt-dlp : sans configuration ni cache de l'utilisateur, avec le ffmpeg trouvé. */

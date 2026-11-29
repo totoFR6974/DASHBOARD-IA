@@ -564,6 +564,8 @@ export interface HubSettings {
   embedModel?: string;
   /** Analyse de vidéos : modèle Ollama de la synthèse (passe 2) ; vide = le modèle de rédaction. */
   videoSynthesisModel?: string;
+  /** Analyse de vidéos : synthèse finale (passe 2) par Claude Haiku, avec le quota Claude ; décoché par défaut. */
+  videoSynthesisClaude?: boolean;
   /** Discussions 📚 avec une IA locale : passages trouvés par le sens plutôt que par mots-clés (défaut : non). */
   semanticContext?: boolean;
   /** Vérifier les mises à jour au démarrage (défaut : oui). */
