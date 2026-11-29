@@ -30,6 +30,7 @@ import { compareSemver, fetchReleases, isPrereleaseVersion, pickLatestRelease, r
 import { ClaudeLogs } from './claude-logs';
 import { OBSIDIAN_WINGET_ARGS, obsidianStatus, registerVaults } from './obsidian';
 import { testVideo as runVideoChecks } from './selftest-video';
+import { testVideoTools } from './selftest-video-tools';
 
 const dir = mkdtempSync(join(tmpdir(), 'hub-ia-test-'));
 const dataDir = join(dir, 'data');
@@ -262,7 +263,10 @@ async function main(): Promise<void> {
   if (process.env.SELFTEST_ONLY === 'imagefix') return testImageFix();
   if (process.env.SELFTEST_ONLY === 'ollamanet') return testOllamaTransport();
   // SELFTEST_ONLY=video : module Vidéo hors ligne (sous-titres, horodatages, images clés, cache, MCP ; ni réseau ni IA).
-  if (process.env.SELFTEST_ONLY === 'video') return runVideoChecks(check);
+  if (process.env.SELFTEST_ONLY === 'video') {
+    await runVideoChecks(check);
+    return testVideoTools(check);
+  }
   // Migration
   console.log('Migration');
   const legacy = hub.listConversations().find((c) => c.id === 'legacy-1');
@@ -276,6 +280,7 @@ async function main(): Promise<void> {
   await testClaudeLogs();
   await testClaudeArchive();
   await runVideoChecks(check);
+  await testVideoTools(check);
   testKnowledgeBasics();
   await testSetup();
   await testOllamaCatalog();
