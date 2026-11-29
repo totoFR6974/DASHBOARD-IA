@@ -9,6 +9,22 @@ export interface ImageModelFile {
   sizeBytes: number;
 }
 
+/** Réglages d'une génération (facultatifs : sans eux, une image 1024×1024 avec une graine au hasard). */
+export interface ImageRunOptions {
+  width?: number;
+  height?: number;
+  seed?: number;
+  /** Nombre d'images produites d'un coup (lot du même graphe). */
+  count?: number;
+}
+
+export const DEFAULT_IMAGE_SIZE = 1024;
+
+/** Dimensions et taille de lot à mettre dans le graphe (valeurs par défaut si absentes). */
+function runShape(opts?: ImageRunOptions): { width: number; height: number; batch: number } {
+  return { width: opts?.width ?? DEFAULT_IMAGE_SIZE, height: opts?.height ?? DEFAULT_IMAGE_SIZE, batch: opts?.count ?? 1 };
+}
+
 export interface ImageModelPreset {
   id: string;
   name: string;
@@ -17,8 +33,8 @@ export interface ImageModelPreset {
   /** Plus c'est haut, meilleur est le modèle (choix par défaut parmi les modèles installés). */
   rank: number;
   files: ImageModelFile[];
-  /** Graphe d'API ComfyUI (format « prompt ») pour une image 1024×1024. */
-  buildGraph(prompt: string, seed: number): Record<string, unknown>;
+  /** Graphe d'API ComfyUI (format « prompt ») : 1024×1024 et une seule image, sauf réglages demandés. */
+  buildGraph(prompt: string, seed: number, opts?: ImageRunOptions): Record<string, unknown>;
 }
 
 const HF = 'https://huggingface.co';
@@ -32,14 +48,15 @@ const SDXL: ImageModelPreset = {
   files: [
     { url: `${HF}/stabilityai/stable-diffusion-xl-base-1.0/resolve/main/sd_xl_base_1.0.safetensors`, subdir: 'checkpoints', file: 'sd_xl_base_1.0.safetensors', sizeBytes: 6938078334 },
   ],
-  buildGraph(prompt, seed) {
+  buildGraph(prompt, seed, opts) {
+    const { width, height, batch } = runShape(opts);
     return {
       '3': {
         class_type: 'KSampler',
         inputs: { seed, steps: 25, cfg: 7, sampler_name: 'dpmpp_2m', scheduler: 'karras', denoise: 1, model: ['4', 0], positive: ['6', 0], negative: ['7', 0], latent_image: ['5', 0] },
       },
       '4': { class_type: 'CheckpointLoaderSimple', inputs: { ckpt_name: 'sd_xl_base_1.0.safetensors' } },
-      '5': { class_type: 'EmptyLatentImage', inputs: { width: 1024, height: 1024, batch_size: 1 } },
+      '5': { class_type: 'EmptyLatentImage', inputs: { width, height, batch_size: batch } },
       '6': { class_type: 'CLIPTextEncode', inputs: { text: prompt, clip: ['4', 1] } },
       '7': { class_type: 'CLIPTextEncode', inputs: { text: 'blurry, low quality, lowres, watermark, signature, text, jpeg artifacts, deformed, extra limbs', clip: ['4', 1] } },
       '8': { class_type: 'VAEDecode', inputs: { samples: ['3', 0], vae: ['4', 2] } },
@@ -61,14 +78,15 @@ const Z_IMAGE_TURBO: ImageModelPreset = {
     { url: `${HF}/Comfy-Org/z_image_turbo/resolve/main/split_files/text_encoders/qwen_3_4b.safetensors`, subdir: 'text_encoders', file: 'qwen_3_4b.safetensors', sizeBytes: 8044982048 },
     { url: `${HF}/Comfy-Org/z_image_turbo/resolve/main/split_files/vae/ae.safetensors`, subdir: 'vae', file: 'ae.safetensors', sizeBytes: 335304388 },
   ],
-  buildGraph(prompt, seed) {
+  buildGraph(prompt, seed, opts) {
+    const { width, height, batch } = runShape(opts);
     return {
       '1': { class_type: 'UNETLoader', inputs: { unet_name: 'z_image_turbo_bf16.safetensors', weight_dtype: 'default' } },
       '2': { class_type: 'ModelSamplingAuraFlow', inputs: { model: ['1', 0], shift: 3 } },
       '3': { class_type: 'CLIPLoader', inputs: { clip_name: 'qwen_3_4b.safetensors', type: 'lumina2', device: 'default' } },
       '4': { class_type: 'CLIPTextEncode', inputs: { text: prompt, clip: ['3', 0] } },
       '5': { class_type: 'ConditioningZeroOut', inputs: { conditioning: ['4', 0] } },
-      '6': { class_type: 'EmptySD3LatentImage', inputs: { width: 1024, height: 1024, batch_size: 1 } },
+      '6': { class_type: 'EmptySD3LatentImage', inputs: { width, height, batch_size: batch } },
       '7': {
         class_type: 'KSampler',
         inputs: { seed, steps: 8, cfg: 1, sampler_name: 'res_multistep', scheduler: 'simple', denoise: 1, model: ['2', 0], positive: ['4', 0], negative: ['5', 0], latent_image: ['6', 0] },

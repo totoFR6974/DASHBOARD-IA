@@ -68,12 +68,14 @@ import { installObsidian as runObsidianInstall, obsidianStatus, registerVaults }
 import { ClaudeProvider, ClaudeSessionLostError } from './providers/claude';
 import { readLiveMetas, type SpontaneousInfo, type SpontaneousTurn } from './providers/claude-live';
 import { ComfyUIProvider, IMAGE_PROVIDERS } from './providers/comfyui';
+import { IMAGE_PRESETS, imagePreset, presetSize, type ImageRunOptions } from './image-models';
+import type { ModelsInventory, WorkflowRequest } from './model-tools';
 import { OllamaProvider } from './providers/ollama';
 import { CodexProvider } from './providers/codex';
 import { AntigravityProvider } from './providers/antigravity';
 import { CancelledError, type Provider, type RunContext, type RunResult } from './providers/provider';
 import { JsonFile } from './store';
-import { DELEGATION_TOOLS, KNOWLEDGE_TOOLS, VIDEO_TOOLS, MCP_SERVER_NAME, McpServer, chooseNotesBase, type DelegableAgent, type DelegationResult } from './mcp-server';
+import { DELEGATION_TOOLS, KNOWLEDGE_TOOLS, MODEL_TOOLS, VIDEO_TOOLS, MCP_SERVER_NAME, McpServer, chooseNotesBase, type DelegableAgent, type DelegationResult } from './mcp-server';
 import { VideoTools } from './video-tools';
 import { formatChatFiche, formatToolResult, parseVideoCommand, VideoAnalyzer, WhisperBridge, type VideoProgress } from './video';
 import { defaultEmbedModel, EMBED_MODELS, SemanticIndex } from './semantic';
@@ -148,6 +150,8 @@ interface LaunchOptions {
   transparent?: boolean;
   /** Images jointes au prompt (chemins absolus) : modèle vision Ollama, ou chemins donnés à Claude. */
   images?: string[];
+  /** Images : taille, graine et nombre demandés (workflow lancé par lancer_workflow). */
+  imageOptions?: ImageRunOptions;
   /** Autres fichiers joints (chemins absolus) : Claude les lit lui-même ; pour Ollama, leur texte est déjà dans le prompt. */
   files?: string[];
   /** Ollama : taille de contexte demandée (texte des fichiers joints). */
@@ -682,6 +686,8 @@ export class Hub {
       searchNotes: (parent, question, base, nombre) => this.searchNotesForAgent(parent, question, base, nombre),
       delegationEnabled: () => this.settings.delegationEnabled !== false,
       analyzeVideo: (parent, cible, demande, images, signal) => this.analyzeVideoForAgent(parent, cible, demande, images, signal),
+      listModels: () => this.modelsInventory(),
+      launchWorkflow: (parent, request) => this.launchImageWorkflow(parent, request),
     });
 
     this.setup = new Setup({
@@ -1350,6 +1356,7 @@ export class Hub {
       addDirs: spec.addDirs,
       transparent: spec.transparent,
       images: spec.images,
+      imageOptions: spec.imageOptions,
     });
     return { task, done };
   }
@@ -1390,7 +1397,7 @@ export class Hub {
         const isClaude = info.id === 'claude';
         const extraTools = isClaude ? this.settings.claudeAllowedMcp.map(mcpToolPrefix) : [];
         // chercher_notes (lecture seule) toujours autorisé ; la délégation seulement si elle est activée dans les réglages.
-        const hubTools = mcp ? [...(this.settings.delegationEnabled !== false ? DELEGATION_TOOLS : []), ...KNOWLEDGE_TOOLS, ...VIDEO_TOOLS] : [];
+        const hubTools = mcp ? [...(this.settings.delegationEnabled !== false ? DELEGATION_TOOLS : []), ...KNOWLEDGE_TOOLS, ...MODEL_TOOLS, ...VIDEO_TOOLS] : [];
         const allowedTools = [...hubTools, ...extraTools];
         const addDirs = [...(run.addDirs ?? []), ...(isClaude ? this.settings.claudeExtraDirs.filter((d) => existsSync(d)) : [])];
         // Fiches vidéo (analyser_video) : Claude doit pouvoir lire la fiche et les images clés par leur chemin absolu.
@@ -1429,6 +1436,7 @@ export class Hub {
           forkSession: run.forkSession,
           systemAppend,
           ...(run.transparent ? { transparent: true } : {}),
+          ...(run.imageOptions ? { imageOptions: run.imageOptions } : {}),
           ...(allowedTools.length ? { allowedTools } : {}),
           ...(mcp ? { mcpConfigPath: mcp.configPath } : {}),
           ...(env ? { extraEnv: env } : {}),
@@ -1612,6 +1620,7 @@ export class Hub {
     lines.push(
       "Notes de l'utilisateur : l'outil mcp__hub__chercher_notes (paramètres : question, base facultative, nombre facultatif) retrouve PAR LE SENS les passages de ses bases de connaissances (notes Markdown/Obsidian du hub), même sans les mots exacts. Utilise-le dès que la demande peut s'appuyer sur ce qu'il a déjà noté (projets, décisions, préférences, comptes rendus).",
       "Vidéos : l'outil mcp__hub__analyser_video (paramètres : url_ou_chemin, demande facultative, images facultatif) transforme une vidéo YouTube (ou un fichier vidéo local) en fiche Markdown légère, EN LOCAL et sans quota : texte horodaté + images clés décrites ; il renvoie un court résumé et les chemins absolus de la fiche et des images. Utilise-le plutôt que de regarder ou de transcrire toi-même une vidéo ; avec une demande précise, tu obtiens les passages utiles avec leur lien horodaté.",
+      "Modèles locaux : l'outil mcp__hub__lister_modeles (paramètre facultatif type : ollama, images, workflows ou tout) liste ce qui est installé et utilisable sur le PC : modèles Ollama (taille, vision), modèles et workflows d'images.",
       '',
       'Règles :',
       "- MONTRER UNE IMAGE : pour montrer une image du PC (capture d'écran, maquette, rendu), écris son CHEMIN ABSOLU dans ta réponse (ex. C:\\dossier\\capture.png) : le hub l'affiche en vignette dans la discussion. Un lien Markdown vers un chemin relatif au dossier de la discussion marche aussi.",
@@ -1621,6 +1630,7 @@ export class Hub {
     } else if (imageAgent) {
       lines.push(
         `- IMAGES : pour toute demande d'image, de visuel, d'illustration, d'icône, de concept art ou de maquette visuelle d'écran/interface, génère-la avec l'agent « ${imageAgent.id} » via demander_a. Décris l'image EN ANGLAIS, précisément (sujet, style, couleurs, cadrage ; pour une interface : « game UI mockup, … » avec la disposition des éléments ; un texte court à afficher se met entre guillemets). Pour un lot d'icônes ou d'éléments, fais plutôt une demande par élément (plus net). Il renvoie le chemin du fichier : cite-le dans ta réponse (l'utilisateur voit l'image dans le hub).`,
+        "- WORKFLOW D'IMAGES PRÉCIS : mcp__hub__lancer_workflow (workflow, prompt en anglais ; facultatifs taille, graine, nombre, fond_transparent) génère une image avec un workflow listé par lister_modeles (type=workflows) plutôt que le réglage par défaut de l'agent ; il renvoie les chemins absolus des images.",
         "- Si l'utilisateur demande de « générer une interface / un écran » sans autre précision, produis d'abord une maquette visuelle avec cet agent, puis explique-la brièvement et propose la suite (l'implémenter, la modifier).",
         `- FOND TRANSPARENT : pour une icône, un objet, un personnage ou un élément de jeu à intégrer (ex. Roblox : decal, image d'interface), ajoute le paramètre fond_transparent: true à demander_a. Le hub détoure l'image en local et renvoie DEUX chemins : l'original et la version « …-detoure.png » (PNG avec canal alpha) — c'est celle-ci à utiliser. Ne mets PAS « transparent background » dans la description (le modèle dessinerait un damier) : décris juste le sujet, le hub ajoute lui-même un fond uni. Pas de fond transparent pour une scène, un décor ou une maquette d'écran.${imageAgent.transparent ? ` (L'agent « ${imageAgent.id} » est réglé pour toujours détourer ; fond_transparent: false l'en empêche.)` : ''}`,
       );
@@ -2320,7 +2330,7 @@ export class Hub {
   }
 
   /** Exécute une sous-tâche confiée par une tâche en cours et renvoie son résultat. */
-  async delegate(callerKey: string, agentRef: string, demande: string, contexte?: string, options: { transparent?: boolean; images?: string[] } = {}): Promise<DelegationResult> {
+  async delegate(callerKey: string, agentRef: string, demande: string, contexte?: string, options: { transparent?: boolean; images?: string[]; model?: string; imageRun?: ImageRunOptions } = {}): Promise<DelegationResult> {
     // Session Claude persistante : l'appelant est la réponse en cours (ou la dernière) de la discussion ; la session
     // peut déléguer tant qu'elle est ouverte (ex. un agent d'arrière-plan après la fin de la réponse).
     const liveConv = callerKey.startsWith('live:') ? callerKey.slice(5) : null;
@@ -2349,7 +2359,8 @@ export class Hub {
     const isImage = IMAGE_PROVIDERS.has(info.id);
     // Modèle et images : l'Observateur prend un modèle vision installé ; sans images explicites, il regarde
     // les chemins d'images cités dans la demande.
-    const model = roleModel(role, info);
+    // Workflow d'images choisi (lancer_workflow) : son modèle remplace celui de l'agent.
+    const model = isImage && options.model ? options.model : roleModel(role, info);
     const vision = !!model && !!info.visionModels?.includes(model);
     if (role.id === OBSERVER_ID && !vision) {
       throw new Error("Aucun modèle vision installé dans Ollama : l'Observateur ne peut pas regarder d'image (Réglages › Modèle vision pour le télécharger).");
@@ -2401,6 +2412,7 @@ export class Hub {
       addDirs,
       // Fond transparent : paramètre fond_transparent de demander_a ; sinon réglage de l'agent ou mots de la demande.
       transparent: isImage && (options.transparent ?? (!!role.transparent || wantsTransparent(demande))),
+      ...(isImage && options.imageRun ? { imageOptions: options.imageRun } : {}),
     });
     let timedOut = false;
     const timer = setTimeout(() => {
@@ -2413,6 +2425,57 @@ export class Hub {
     if (timedOut) throw new Error(`Délai dépassé : « ${role.name} » n'a pas répondu en 15 minutes.`);
     if (t.status === 'cancelled') throw new Error('Sous-tâche annulée.');
     throw new Error(`« ${role.name} » a échoué : ${t.error ?? 'erreur inconnue'}`);
+  }
+
+  /**
+   * Outil MCP lister_modeles : modèles Ollama installés, modèles d'images installés (celui de l'Illustrateur en
+   * premier choix) et workflows d'images utilisables. Un « workflow » d'images = un préréglage ComfyUI (image-models.ts).
+   */
+  async modelsInventory(): Promise<ModelsInventory> {
+    const ollama = await this.ollamaCatalog.installedModels();
+    const infos = await this.listProviders();
+    const comfyInfo = infos.find((i) => i.id === 'comfyui');
+    const comfy = this.providers.get('comfyui') as ComfyUIProvider | undefined;
+    const usable = comfy && comfyInfo?.available ? comfy.usablePresetIds() : [];
+    const presets = usable.map((id) => imagePreset(id)).filter((p): p is NonNullable<typeof p> => !!p).sort((a, b) => b.rank - a.rank);
+    const illustrator = this.imageRole(infos);
+    const wanted = imagePreset(illustrator && comfyInfo ? roleModel(illustrator, comfyInfo) : comfyInfo?.defaultModel)?.id;
+    const defaultId = presets.find((p) => p.id === wanted)?.id ?? presets[0]?.id;
+    return {
+      ollama: { running: ollama.running, models: ollama.installed.map((m) => ({ name: m.name, sizeBytes: m.sizeBytes, vision: m.vision, embedding: m.embedding })) },
+      images: {
+        available: presets.length > 0,
+        simulated: !!comfy?.simulated(),
+        models: presets.map((p) => ({ id: p.id, name: p.name, sizeBytes: presetSize(p), isDefault: p.id === defaultId })),
+        missing: IMAGE_PRESETS.filter((p) => !presets.some((u) => u.id === p.id)).map((p) => p.id),
+      },
+      workflows: presets.map((p) => ({ id: p.id, name: p.name, description: p.description, isDefault: p.id === defaultId })),
+    };
+  }
+
+  /** Agent d'images utilisable (l'Illustrateur de préférence). */
+  private imageRole(infos: ProviderInfo[]): AgentRole | undefined {
+    const ok = (r: AgentRole) => IMAGE_PROVIDERS.has(r.providerId) && !!infos.find((i) => i.id === r.providerId)?.available;
+    return this.settings.roles.find((r) => r.id === 'illustrateur' && ok(r)) ?? this.settings.roles.find(ok);
+  }
+
+  /**
+   * Outil MCP lancer_workflow : génère des images avec un workflow précis. Même chemin que demander_a avec l'agent
+   * d'images (sous-tâche de la discussion, vignettes dans la discussion parente), mais avec le modèle du workflow et
+   * les réglages demandés (taille, graine, nombre) à la place de ceux de l'agent.
+   */
+  async launchImageWorkflow(callerKey: string, req: WorkflowRequest): Promise<DelegationResult> {
+    const inv = await this.modelsInventory();
+    if (!inv.workflows.some((w) => w.id === req.workflow)) throw new Error(`Workflow indisponible : « ${req.workflow} ». Disponibles : ${inv.workflows.map((w) => w.id).join(', ') || 'aucun'}.`);
+    const role = this.imageRole(await this.listProviders());
+    if (!role) throw new Error("Aucun agent d'images disponible (Illustrateur) : ComfyUI n'est pas installé.");
+    const imageRun: ImageRunOptions = {
+      ...(req.width ? { width: req.width } : {}),
+      ...(req.height ? { height: req.height } : {}),
+      ...(req.seed !== undefined ? { seed: req.seed } : {}),
+      ...(req.count ? { count: req.count } : {}),
+    };
+    return this.delegate(callerKey, role.id, req.prompt, undefined, { model: req.workflow, imageRun, ...(req.transparent === undefined ? {} : { transparent: req.transparent }) });
   }
 
   /** Historique pour une IA sans mémoire propre : les réponses des autres IA lui sont montrées comme du contexte. */

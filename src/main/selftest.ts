@@ -30,6 +30,7 @@ import { compareSemver, fetchReleases, isPrereleaseVersion, pickLatestRelease, r
 import { ClaudeLogs } from './claude-logs';
 import { OBSIDIAN_WINGET_ARGS, obsidianStatus, registerVaults } from './obsidian';
 import { testVideo as runVideoChecks } from './selftest-video';
+import { testModelTools } from './selftest-models';
 
 const dir = mkdtempSync(join(tmpdir(), 'hub-ia-test-'));
 const dataDir = join(dir, 'data');
@@ -263,6 +264,8 @@ async function main(): Promise<void> {
   if (process.env.SELFTEST_ONLY === 'ollamanet') return testOllamaTransport();
   // SELFTEST_ONLY=video : module Vidéo hors ligne (sous-titres, horodatages, images clés, cache, MCP ; ni réseau ni IA).
   if (process.env.SELFTEST_ONLY === 'video') return runVideoChecks(check);
+  // SELFTEST_ONLY=modeltools : outils MCP lister_modeles et lancer_workflow (faux Ollama, images simulées ; aucun appel d'IA).
+  if (process.env.SELFTEST_ONLY === 'modeltools') return testModelTools(check);
   // Migration
   console.log('Migration');
   const legacy = hub.listConversations().find((c) => c.id === 'legacy-1');
@@ -279,6 +282,7 @@ async function main(): Promise<void> {
   testKnowledgeBasics();
   await testSetup();
   await testOllamaCatalog();
+  await testModelTools(check);
 
   const providers = await hub.listProviders(true);
   for (const p of providers) console.log(`• ${p.name} : ${p.available ? 'OK' : 'indisponible'} — ${p.detail}`);
@@ -411,7 +415,7 @@ async function testDelegation(HAIKU: { providerId: string; model?: string }): Pr
   check(getRes.status === 405, `GET → 405 (${getRes.status})`);
   const list = await rpc('tools/list', undefined);
   const names = (list.body?.result?.tools ?? []).map((t: any) => t.name).sort();
-  check(JSON.stringify(names) === JSON.stringify(['analyser_video', 'chercher_notes', 'demander_a', 'lister_agents']), `tools/list : ${names.join(', ')}`);
+  check(JSON.stringify(names) === JSON.stringify(['analyser_video', 'chercher_notes', 'demander_a', 'lancer_workflow', 'lister_agents', 'lister_modeles']), `tools/list : ${names.join(', ')}`);
   const vidMissing = await rpc('tools/call', { name: 'analyser_video', arguments: {} });
   check(vidMissing.body?.result?.isError === true && /url_ou_chemin/.test(vidMissing.body?.result?.content?.[0]?.text ?? ''), 'analyser_video sans lien → isError');
   const vidBad = await rpc('tools/call', { name: 'analyser_video', arguments: { url_ou_chemin: 'https://exemple.org/video.mp4' } });

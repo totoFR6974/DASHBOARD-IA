@@ -7,7 +7,7 @@
 //   HUB_CLAUDE_LOGS_ROOT : faux journaux Claude Code (continuer / copier une session) au lieu de ~/.claude/projects.
 import { nativeImage, type BrowserWindow } from 'electron';
 import { cpSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { isAbsolute, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { randomUUID } from 'node:crypto';
 import { fakeIllustration } from './fake-image';
@@ -1270,6 +1270,56 @@ export async function smokeFakeClaude(win: BrowserWindow, outDir: string, shot: 
       { status: d2.p?.status, error: d2.p?.error ?? k2?.error, images: k2?.images, input: d2.tool?.input },
     );
     check('B mode image utilisé', true, imageMode);
+
+    // B3. Outils lister_modeles / lancer_workflow appelés par le faux Claude via le vrai serveur MCP du hub.
+    // Toujours en images SIMULÉES : le résultat doit être déterministe (modèle, taille, graine, nombre d'images).
+    const realImages = process.env.HUB_FAKE_IMAGE;
+    process.env.HUB_FAKE_IMAGE = '1';
+    provs = await providers();
+    try {
+      const cm = await newConv('FC · lister modèles');
+      await select('FC · lister modèles');
+      const [pm] = await waitDone(await send(cm.id, '[fake:models] Quels modèles sont installés ?'), 180);
+      const tm = readLog().filter((e) => e.event === 'tool' && e.name === 'mcp__hub__lister_modeles').pop();
+      check('B3 lister_modeles : outil appelé via le serveur MCP du hub, sans erreur', !!tm && !tm.isError && /Modèles d'images/.test(tm.result) && /Workflows d'images/.test(tm.result), tm ? { isError: tm.isError, result: tm.result?.slice(0, 400) } : 'aucun appel');
+      check('B3 lister_modeles : liste les workflows lançables (sdxl) et la section Ollama', /- sdxl —/.test(tm?.result ?? '') && /Ollama/.test(tm?.result ?? ''), tm?.result?.slice(0, 600));
+      check('B3 lister_modeles : tâche terminée, activité « outil » visible', pm?.status === 'done' && pm.output.includes(SIGNATURE) && pm.activity?.some((a: any) => a.kind === 'tool' && /lister_modeles/.test(a.text)), { status: pm?.status, error: pm?.error, activity: pm?.activity?.map((a: any) => a.text) });
+      const cmi = await newConv('FC · lister modèles (workflows)');
+      const [pm2] = await waitDone(await send(cmi.id, '[fake:models] type : workflows'), 180);
+      const tm2 = readLog().filter((e) => e.event === 'tool' && e.name === 'mcp__hub__lister_modeles').pop();
+      check('B3 lister_modeles type=workflows : seulement les workflows', pm2?.status === 'done' && tm2?.input?.type === 'workflows' && /Workflows d'images/.test(tm2.result) && !/Modèles Ollama/.test(tm2.result), { status: pm2?.status, input: tm2?.input, result: tm2?.result?.slice(0, 300) });
+
+      const wf = async (title: string, extra: string) => {
+        const c = await newConv(title);
+        await select(title);
+        const [pw] = await waitDone(await send(c.id, `[fake:workflow] ${extra}`), 300);
+        const kidsW = (await tasks()).filter((t) => t.parentTaskId === pw?.id);
+        return { c, pw, kidsW, tw: readLog().filter((e) => e.event === 'tool' && e.name === 'mcp__hub__lancer_workflow').pop() };
+      };
+      const w = await wf('FC · lancer workflow', 'Lance le workflow sdxl en 768x512');
+      check('B3 lancer_workflow : outil appelé avec les bons paramètres, sans erreur', !!w.tw && !w.tw.isError && w.tw.input?.workflow === 'sdxl' && w.tw.input?.taille === '768x512' && w.tw.input?.nombre === 2, w.tw ? { input: w.tw.input, isError: w.tw.isError, result: w.tw.result?.slice(0, 400) } : 'aucun appel');
+      check('B3 lancer_workflow : tâche parente terminée', w.pw?.status === 'done' && w.pw.output.includes(SIGNATURE), { status: w.pw?.status, error: w.pw?.error, output: w.pw?.output?.slice(0, 300) });
+      const kw = w.kidsW[0];
+      check('B3 lancer_workflow : sous-tâche Illustrateur (ComfyUI) liée à la parente, modèle = workflow demandé', w.kidsW.length === 1 && kw.agent === 'Illustrateur' && kw.providerId === 'comfyui' && kw.status === 'done' && kw.model === 'sdxl' && kw.conversationId === null, w.kidsW.map((k) => ({ agent: k.agent, provider: k.providerId, status: k.status, model: k.model, error: k.error })));
+      const wImgs: string[] = kw?.images ?? [];
+      check('B3 lancer_workflow : 2 images produites (chemins absolus existants)', wImgs.length === 2 && wImgs.every((x) => isAbsolute(x) && existsSync(x)), wImgs);
+      check('B3 lancer_workflow : réglages (taille, graine, nombre) rapportés dans le résultat', /768x512/.test(w.tw?.result ?? '') && /graine 7/.test(w.tw?.result ?? '') && /2 image/.test(w.tw?.result ?? ''), w.tw?.result?.slice(0, 500));
+      const pcw = await conv(w.c.id);
+      const mw = pcw?.messages?.filter((m: any) => m.role === 'assistant').pop();
+      check('B3 lancer_workflow : images recopiées dans le message de la discussion parente', wImgs.length > 0 && wImgs.every((x) => mw?.images?.includes(x)), { message: mw?.images, kid: wImgs });
+
+      const bad = await wf('FC · lancer workflow inconnu', 'workflow : inexistant');
+      check('B3 lancer_workflow : workflow inconnu → erreur claire listant les workflows, aucune sous-tâche', !!bad.tw && bad.tw.isError === true && /Workflow inconnu/.test(bad.tw.result) && /sdxl/.test(bad.tw.result) && bad.kidsW.length === 0 && bad.pw?.status === 'done', { isError: bad.tw?.isError, result: bad.tw?.result?.slice(0, 300), kids: bad.kidsW.length, status: bad.pw?.status });
+      const empty = await wf('FC · lancer workflow sans prompt', 'sans-prompt');
+      check('B3 lancer_workflow : prompt vide → erreur claire, aucune sous-tâche', !!empty.tw && empty.tw.isError === true && /Prompt vide/.test(empty.tw.result) && empty.kidsW.length === 0, { isError: empty.tw?.isError, result: empty.tw?.result?.slice(0, 300), kids: empty.kidsW.length });
+      const big = await wf('FC · lancer workflow taille refusée', 'taille : 4000x4000');
+      check('B3 lancer_workflow : taille hors limites → erreur claire, aucune sous-tâche', !!big.tw && big.tw.isError === true && /Taille refusée/.test(big.tw.result) && big.kidsW.length === 0, { isError: big.tw?.isError, result: big.tw?.result?.slice(0, 300), kids: big.kidsW.length });
+    } finally {
+      if (realImages === undefined) delete process.env.HUB_FAKE_IMAGE;
+      else process.env.HUB_FAKE_IMAGE = realImages;
+      if (imageMode.startsWith('simulé')) process.env.HUB_FAKE_IMAGE = '1';
+      provs = await providers();
+    }
 
     // G2. Annulation de la parente pendant la sous-tâche : la sous-tâche est annulée aussi, aucun process ne reste.
     const c3 = await newConv('FC · annulation pendant délégation');
