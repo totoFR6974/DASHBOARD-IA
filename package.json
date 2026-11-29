@@ -12,6 +12,7 @@
     "start": "node build.mjs && electron .",
     "selftest": "node build.mjs && node dist/selftest.js",
     "smoke": "node build.mjs && electron . --smoke",
+    "eval:video": "esbuild scripts/eval-video.ts --bundle --platform=node --format=cjs --outfile=dist/eval-video.js --log-level=warning && node dist/eval-video.js",
     "test:image": "esbuild scripts/test-image.ts --bundle --platform=node --format=cjs --outfile=dist/test-image.js --external:7zip-bin --log-level=warning && node dist/test-image.js",
     "icon": "electron scripts/make-icon.mjs",
     "dist": "node build.mjs && electron-builder --win nsis portable --publish never",

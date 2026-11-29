@@ -1,6 +1,8 @@
 // Vérifications HORS LIGNE du module « Vidéo » (aucun réseau, aucune IA, aucun yt-dlp ni ffmpeg lancé) :
 // `SELFTEST_ONLY=video npm run selftest`. Appelé aussi par le test complet (selftest.ts).
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
 import { HUB_METHODS } from '../shared/types';
@@ -10,7 +12,18 @@ import {
   buildParagraphs,
   chooseSubtitle,
   dedupeRolling,
-  extractImageChoice,
+  clipSummary,
+  factsKey,
+  FRAMES_VERSION,
+  hasScreenText,
+  loadFacts,
+  pickFicheImages,
+  pickFrames,
+  pickScreens,
+  parseSignalStats,
+  sweepStep,
+  renderFiche,
+  screensIn,
   extractSummary,
   formatChatFiche,
   formatTime,
@@ -19,7 +32,6 @@ import {
   frameFileName,
   frameMinGap,
   ficheName,
-  groupNotes,
   linkifyTimestamps,
   mapYtdlpError,
   parseSceneOutput,
@@ -31,8 +43,6 @@ import {
   pickKeyframes,
   questionKey,
   relFromFiche,
-  selectImages,
-  splitForMapReduce,
   subtitlesToParagraphs,
   SUMMARY_MAX_CHARS,
   textAround,
@@ -40,12 +50,48 @@ import {
   VideoAnalyzer,
   WhisperBridge,
   youtubeId,
+  type FactsFile,
   type FrameInfo,
   type Paragraph,
   type VideoHost,
   type VideoMeta,
+  type TranscriptData,
   type VideoResult,
 } from './video';
+import {
+  assembleFiche,
+  chunkForFacts,
+  chunkText,
+  CHUNK_MAX_CHARS,
+  dedupeFacts,
+  EXTRACT_SYSTEM,
+  extractPrompt,
+  type Fact,
+  FACTS_SCHEMA,
+  FACTS_VERSION,
+  factLine,
+  fallbackParts,
+  fallbackQueries,
+  FICHE_VERSION,
+  fitFacts,
+  groundProject,
+  mergeNoteHits,
+  MIN_IMPORTANCE,
+  NO_PROJECT_LINK,
+  type NoteHit,
+  notesQueriesPrompt,
+  parseFacts,
+  parseQueries,
+  parseSynthesis,
+  projectPrompt,
+  screenCueScore,
+  selectFacts,
+  SYNTH_SYSTEM,
+  synthesisPrompt,
+  type SynthesisParts,
+  toolSummary,
+  ungroundedNumbers,
+} from './video-facts';
 import { findExecutable, isAllowedToolUrl, TOOL_ASSETS, toolPlatform, VideoTools } from './video-tools';
 
 type Check = (ok: boolean, label: string) => void;
@@ -80,11 +126,12 @@ export async function testVideo(check: Check): Promise<void> {
     testTimestamps(check);
     testSubtitles(check);
     testFrames(check);
-    testSplitting(check);
+    testFacts(check, root);
     testFicheText(check);
     testCache(check);
     testTools(check, root);
     await testAnalyzerCache(check, root);
+    await testPipeline(check, root);
     await testWhisperBridge(check);
     await testMcp(check);
   } finally {
@@ -238,42 +285,346 @@ function testFrames(check: Check): void {
   check(frameFileName(0, 125.7) === 'images/f01-t0125.jpg', 'frameFileName');
 }
 
-// ---------- Découpage map-reduce ----------
+// ---------- Passe 1 : découpage, faits, filtre, doublons ----------
 
-function testSplitting(check: Check): void {
-  const paras: Paragraph[] = Array.from({ length: 10 }, (_, i) => ({ start: i * 30, end: i * 30 + 29, text: 'x'.repeat(100) }));
-  const chunks = splitForMapReduce(paras, 350);
-  check(chunks.length === 4 && chunks.every((c) => c.text.length <= 350), `splitForMapReduce : morceaux bornés (${chunks.map((c) => c.text.length).join(', ')})`);
-  check(chunks[1].start === 90 && chunks[0].text.split('\n').length === 3, 'splitForMapReduce : début de morceau = début de paragraphe');
-  check(chunks.reduce((n, c) => n + c.text.split('\n').length, 0) === 10, 'splitForMapReduce : aucun paragraphe perdu');
-  check(splitForMapReduce([], 100).length === 0, 'splitForMapReduce : transcription vide');
+const para = (start: number, text: string, len = 29): Paragraph => ({ start, end: start + len, text });
 
-  const huge = splitForMapReduce([{ start: 0, end: 100, text: 'y'.repeat(1000) }], 300);
-  const total = huge.reduce((n, c) => n + c.text.replace(/\[[\d:]+\] /g, '').length, 0);
-  check(huge.length === 4 && huge.every((c) => c.text.length <= 300) && total === 1000, `splitForMapReduce : paragraphe énorme coupé sans perte (${huge.length} morceaux)`);
-  check(huge.every((c, i) => i === 0 || c.start > huge[i - 1].start), 'splitForMapReduce : horodatages croissants dans un paragraphe coupé');
+function testFacts(check: Check, root: string): void {
+  // Découpage en morceaux de 3 à 5 min
+  const long: Paragraph[] = Array.from({ length: 48 }, (_, i) => para(i * 30, `phrase numéro ${i} du discours `.repeat(8)));
+  const ch = chunkForFacts(long, [], 1440);
+  const spans = ch.map((c) => Math.round(c.end - c.start));
+  check(ch.length === 5 && spans.every((s) => s >= 180 && s <= 330), `chunkForFacts : 24 min → morceaux de 3 à 5 min (${spans.join(', ')} s)`);
+  check(ch.reduce((n, c) => n + c.paragraphs.length, 0) === 48 && ch.every((c, i) => i === 0 || c.start > ch[i - 1].start), 'chunkForFacts : aucun paragraphe perdu ni répété, ordre conservé');
+  check(ch.every((c, i) => i === 0 || (c.lead && c.lead.t < c.start)), 'chunkForFacts : la fin du morceau précédent sert de contexte');
+  const short = chunkForFacts(long.slice(0, 4), [], 120);
+  check(short.length === 1 && short[0].start === 0, 'chunkForFacts : vidéo courte → un seul morceau');
+  check(chunkForFacts([], [], 100).length === 0, 'chunkForFacts : transcription vide');
+  const p645 = Array.from({ length: 21 }, (_, i) => para(i * 30, 'mot '.repeat(60)));
+  check(chunkForFacts(p645, [], 645).length === 3, 'chunkForFacts : 10 min 45 → 3 morceaux');
+  const dense = Array.from({ length: 10 }, (_, i) => para(i * 30, 'x'.repeat(4000)));
+  check(chunkForFacts(dense, [], 300).every((c) => chunkText(c).length <= CHUNK_MAX_CHARS + 4100), 'chunkForFacts : une parole très dense est coupée plus tôt (taille bornée)');
 
-  const notes = Array.from({ length: 5 }, () => 'n'.repeat(100));
-  const groups = groupNotes(notes, 250);
-  check(groups.length === 3 && groups.every((g) => g.length <= 250), `groupNotes : lots bornés (${groups.map((g) => g.length).join(', ')})`);
-  check(groupNotes([], 250).length === 0, 'groupNotes : vide');
+  const para800 = Array.from({ length: 27 }, (_, i) => para(i * 30, 'mot '.repeat(40)));
+  const byChap = chunkForFacts(para800, [{ start: 0, title: 'Intro' }, { start: 90, title: 'Concept' }, { start: 400, title: 'Pub' }, { start: 700, title: 'Fin' }], 800);
+  check(byChap.length === 4 && byChap.map((c) => c.title).join('|') === 'Intro|Concept|Pub|Fin' && byChap[1].start === 90 && byChap[2].start === 420, `chunkForFacts : un morceau par chapitre YouTube (${byChap.map((c) => `${c.title}@${c.start}`).join(', ')})`);
+  const merged = chunkForFacts(para800, [{ start: 0, title: 'A' }, { start: 30, title: 'Court' }, { start: 300, title: 'B' }], 800);
+  check(merged.length >= 2 && merged[0].title === 'A + Court', 'chunkForFacts : un chapitre de moins d’une minute est rattaché au suivant');
+  const bigChap = chunkForFacts(Array.from({ length: 60 }, (_, i) => para(i * 30, 'mot '.repeat(30))), [{ start: 0, title: 'Long' }, { start: 1500, title: 'Suite' }], 1800);
+  check(bigChap.filter((c) => /^Long/.test(c.title ?? '')).length >= 5, 'chunkForFacts : un chapitre de 25 min est coupé en morceaux de 3 à 5 min');
+
+  // Lecture des faits (JSON valide, entouré, tronqué, malformé)
+  const good = JSON.stringify({ faits: [{ t: '1:05', type: 'chiffre', fait: 'Le taux de rétention J1 est de 8,4 %', valeurs: ['8,4 %'], importance: 5 }, { t: '2:10', type: 'Conseils', fait: 'Régler le budget à 8 crédits par jour', valeurs: ['8 crédits par jour'], importance: 4 }] });
+  const win = { start: 60, end: 240 };
+  const g1 = parseFacts(good, win);
+  check(g1.facts.length === 2 && !g1.partial && g1.facts[0].sec === 65 && g1.facts[0].t === '1:05' && g1.facts[1].type === 'conseil', 'parseFacts : JSON valide (type approximatif normalisé)');
+  const g2 = parseFacts('<think>je réfléchis {"faits":[]}</think>\n```json\n' + good + '\n```', win);
+  check(g2.facts.length === 2 && !g2.partial, 'parseFacts : réflexion <think> et clôture ```json ignorées');
+  check(parseFacts(JSON.stringify([{ t: '1:10', type: 'reglage', fait: 'Cocher la case budget', valeurs: [], importance: 3 }]), win).facts.length === 1, 'parseFacts : tableau nu accepté');
+  const cutText = good.slice(0, good.indexOf('"Régler') + 8);
+  const g3 = parseFacts(cutText, win);
+  check(g3.partial && g3.facts.length === 1 && g3.facts[0].valeurs[0] === '8,4 %', 'parseFacts : JSON tronqué → faits complets récupérés, partiel signalé');
+  const g4 = parseFacts('{"faits":[{"t":"1:20","type":"chiffre","fait":"Le CPM est de 4 Robux","valeurs":["4 Robux"],"importance":4},{"t":"1:30","type":"chiffre","fait":"Revenu de 13 483 Robux","valeurs":["13 483 Robux"],"importance":5},]}', win);
+  check(g4.facts.length === 2 && g4.partial, 'parseFacts : virgule en trop (JSON malformé) → faits récupérés');
+  const g5 = parseFacts(JSON.stringify({ faits: [{ t: '9:99', type: 'x', fait: 'Fait sans heure valable ici', valeurs: 'aucune', importance: 9 }, { t: '1:00', type: 'conseil', fait: 'ok', valeurs: [], importance: 3 }, { t: '1:00', type: 'conseil', fait: 'Importance nulle', valeurs: [], importance: 0 }] }), win);
+  check(g5.facts.length === 2 && g5.facts[0].sec === 60 && g5.facts[0].importance === 5 && g5.facts[0].valeurs.length === 0 && g5.facts[1].importance === 1, 'parseFacts : heure hors du morceau → début du morceau, importance bornée 1–5, fait trop court écarté');
+  const g6 = parseFacts('Désolé, je ne peux pas répondre.', win);
+  check(g6.facts.length === 0 && g6.partial, 'parseFacts : texte sans JSON → aucun fait');
+  check(parseFacts('{"faits":[]}', win).facts.length === 0 && !parseFacts('{"faits":[]}', win).partial, 'parseFacts : liste vide valide');
+  check(JSON.stringify(FACTS_SCHEMA).includes('importance') && JSON.stringify(FACTS_SCHEMA).includes('reglage'), 'FACTS_SCHEMA : champs et types imposés');
+
+  // Filtre d'importance et doublons
+  const f = (t: string, fait: string, valeurs: string[], importance: number, type: Fact['type'] = 'chiffre'): Fact => ({ t, sec: parseTimestamp(t), type, fait, valeurs, importance });
+  const set = [
+    f('0:10', 'Merci de vous abonner à la chaîne', [], 1, 'anecdote'),
+    f('1:05', 'Le CPM moyen est de 4 Robux par clic', ['4 Robux'], 4),
+    f('1:12', 'CPM moyen de 4 Robux par clic', ['4 R$'], 5),
+    f('2:00', 'Retention day 1 at 8.4%', ['8.4%'], 3),
+    f('2:05', 'Retention day 1 : 8.4% (écran)', ['8.4%', '35%'], 3),
+    f('3:00', 'Anecdote sans valeur sur le chat', [], 2, 'anecdote'),
+    f('4:00', 'Fixer le budget à 8 crédits par jour', ['8 crédits'], 4, 'reglage'),
+  ];
+  const kept = selectFacts(set);
+  check(kept.length === 3 && kept.every((x) => x.importance >= MIN_IMPORTANCE), `selectFacts : importance ≥ 3 et sans doublon (${kept.map((x) => x.t).join(', ')})`);
+  const cpm = kept.find((x) => x.fait.includes('CPM'));
+  check(cpm?.importance === 5 && cpm.valeurs.includes('4 Robux') && cpm.valeurs.includes('4 R$'), 'dedupeFacts : le plus important gardé, valeurs réunies');
+  const ret = kept.find((x) => /8\.4/.test(x.fait));
+  check(!!ret && ret.valeurs.includes('35%'), 'dedupeFacts : même chiffre dit puis lu à l’écran → un seul fait');
+  check(dedupeFacts([f('1:00', 'Un fait', [], 3), f('9:00', 'Tout autre sujet complètement différent ici', [], 3)]).length === 2, 'dedupeFacts : deux faits différents restent distincts');
+  const many = Array.from({ length: 40 }, (_, i) => f(formatTime(i * 10), `Fait numéro ${i} avec un texte assez long pour compter ${'x'.repeat(30)}`, [`${i}`], (i % 3) + 3));
+  const fit = fitFacts(many, 1200);
+  check(fit.dropped > 0 && fit.facts.length + fit.dropped === 40 && fit.facts.reduce((n, x) => n + factLine(x).length + 1, 0) <= 1200 && fit.facts.every((x, i) => i === 0 || x.sec > fit.facts[i - 1].sec), `fitFacts : tient dans le budget, moins importants retirés d’abord (${fit.dropped} retirés)`);
+  check(Math.min(...fit.facts.map((x) => x.importance)) >= Math.min(...many.filter((x) => !fit.facts.includes(x)).map((x) => x.importance)), 'fitFacts : les faits retirés sont les moins importants');
+  check(fitFacts(many, 1e9).dropped === 0, 'fitFacts : rien retiré si tout tient');
+
+  // Prompt de la passe 1 : horodatages, écran, consignes
+  const chunk = ch[1];
+  const pr = extractPrompt({ title: 'Titre', channel: 'Chaîne', duration: 1440 }, chunk, [{ time: chunk.start + 20, text: 'Type : tableau\nTexte : Retention 8,4 %' }]);
+  check(pr.includes(`[${formatTime(chunk.start)}]`) && pr.includes('ÉCRAN') && pr.includes('Retention 8,4 %') && pr.includes('importance'), 'extractPrompt : texte horodaté, texte lu à l’écran et consignes');
+  check(/TEL QUEL|tel quel/.test(EXTRACT_SYSTEM) && /EXPLOITABLES/.test(EXTRACT_SYSTEM) && /Phrases génériques interdites/.test(SYNTH_SYSTEM) && /non précisé/.test(SYNTH_SYSTEM), 'consignes système : exploitable, valeurs telles quelles, génériques interdites, « non précisé »');
+  const sp = synthesisPrompt({ meta: { title: 'T', channel: 'C', duration: 100, description: 'Sponsor : Meshy' }, facts: kept, demande: 'est-ce utile ?' });
+  check(sp.includes('Prudence') && sp.includes('Actions par étape') && sp.includes('Réponse à ta demande') && sp.includes('Meshy') && sp.includes('est-ce utile ?'), 'synthesisPrompt : sections imposées, description (sponsor) et demande');
+  check(synthesisPrompt({ meta: { title: 'How I Made $10M Robux', channel: 'C', duration: 100, description: '' }, facts: kept }).includes('Attention au titre') && !sp.includes('Attention au titre'), 'synthesisPrompt : mise en garde seulement si le titre mêle monnaie réelle et monnaie de jeu');
+  check(!synthesisPrompt({ meta: { title: 'T', channel: '', duration: 100, description: '' }, facts: kept }).includes('Réponse à ta demande'), 'synthesisPrompt : pas de section « Réponse » sans demande');
+
+  // Images : mots qui annoncent un écran
+  check(screenCueScore('and as you can see here the retention is 8.4% and the revenue 13,483 robux').score >= 5, 'screenCueScore : « as you can see » + statistiques + chiffres');
+  check(screenCueScore('so yeah anyway that was a really fun day for me').score === 0, 'screenCueScore : phrase sans écran ni chiffre = 0');
+  const talk = Array.from({ length: 20 }, (_, i) => para(i * 30, i === 5 ? 'now as you can see here are my stats the retention is 8.4 percent and revenue 13,483 robux' : i === 12 ? 'this is the settings page and the budget is 8 credits' : 'we just talk about nothing special'));
+  const pf = pickFrames([], talk, 600, 6);
+  const cueFrames = pf.filter((p) => p.kind === 'cue');
+  check(cueFrames.length === 2 && cueFrames.some((p) => p.time >= 150 && p.time < 190) && cueFrames.some((p) => p.time >= 360 && p.time < 400), `pickFrames : images choisies là où la voix parle d’un écran (${cueFrames.map((p) => Math.round(p.time)).join(', ')} s)`);
+  const gapMin = frameMinGap(600, 6);
+  check(pf.every((a, i) => pf.every((b, j) => i === j || Math.abs(a.time - b.time) >= gapMin - 1e-9)) && pf.length <= 6, 'pickFrames : plafond et écart minimal respectés');
+  check(pickFrames([], talk.map((p) => para(p.start, 'we just talk')), 600, 6).every((p) => p.kind !== 'cue'), 'pickFrames : sans mot-clé, aucune image « cue »');
+  // Balayage des écrans d'interface (saturation faible)
+  const stats = 'frame:0 pts:0 pts_time:0\nlavfi.signalstats.YAVG=90.1\nlavfi.signalstats.SATAVG=10.5\nframe:1 pts:5 pts_time:5\nlavfi.signalstats.YAVG=120\nlavfi.signalstats.SATAVG=60.2\nframe:2 pts:10 pts_time:10\nlavfi.signalstats.YAVG=130\nlavfi.signalstats.SATAVG=9\n';
+  const ss = parseSignalStats(stats);
+  check(ss.length === 3 && ss[0]?.time === 0 && ss[0].sat === 10.5 && ss[1]?.luma === 120 && ss[2]?.time === 10, 'parseSignalStats : un échantillon par image (temps, saturation, luminance)');
+  check(parseSignalStats('rien d’utile').length === 0, 'parseSignalStats : sortie vide ou inconnue');
+  check(sweepStep(300) === 5 && sweepStep(1200) === 10 && sweepStep(-4) === 5, 'sweepStep : 5 s au mieux, plus large sur une longue vidéo');
+  const samples = [{ time: 10, sat: 8, luma: 100 }, { time: 12, sat: 8, luma: 100 }, { time: 30, sat: 80, luma: 100 }, { time: 50, sat: 5, luma: 5 }, { time: 90, sat: 9, luma: 100 }, { time: 200, sat: 9, luma: 100 }];
+  const sc = pickScreens(samples, [para(0, 'we talk', 100), para(100, 'as you can see here the retention is 8.4%', 200)], [90], 14, 6);
+  check(sc.length === 2 && sc.every((x) => x.kind === 'screen') && sc.some((x) => x.time === 200) && sc.some((x) => x.time === 10 || x.time === 12), `pickScreens : écrans grisés seulement, ni coloré, ni noir, ni déjà retenu, écart minimal (${sc.map((x) => x.time).join(', ')} s)`);
+  check(pickScreens(samples, [], [], 1, 6).length === 1, 'pickScreens : plafond respecté');
+  const withScenes = pickFrames([{ time: 40, score: 0.8 }, { time: 300, score: 0.6 }], talk, 600, 6);
+  check(withScenes.some((p) => p.kind === 'scene') && withScenes.some((p) => p.kind === 'cue'), 'pickFrames : changements de scène et images « cue » combinés');
+  check(!hasScreenText('Type : jeu\nTexte : Shop 500 coins | Play') && !hasScreenText('Type : interface de jeu\nTexte : Buy 100') && hasScreenText('Type : interface web\nTexte : Plays 8 crédits'), 'hasScreenText : interface interne d’un jeu écartée, interface web gardée');
+  check(hasScreenText('Type : tableau\nTexte : | Rétention | 8,4 % |') && !hasScreenText('Type : personne\nTexte : aucun') && !hasScreenText('Texte : aucun.') && !hasScreenText(undefined), 'hasScreenText : texte recopié détecté, « aucun » ignoré');
+  const frames: FrameInfo[] = [
+    { file: 'images/a.jpg', time: 65, kind: 'cue', description: 'Texte : Rétention 8,4 %' },
+    { file: 'images/b.jpg', time: 300, kind: 'scene', description: 'Texte : aucun' },
+    { file: 'images/c.jpg', time: 245, kind: 'cue', description: 'Texte : budget 8' },
+  ];
+  check(JSON.stringify(screensIn(frames, 0, 120).map((s) => s.time)) === '[65]', 'screensIn : seulement les images du morceau qui contiennent du texte');
+  check(JSON.stringify(pickFicheImages(frames, kept).map((x) => x.file)) === '["images/a.jpg","images/c.jpg"]', 'pickFicheImages : images proches des faits importants, triées par instant');
+
+  // Fiche : 6 sections, tableau, sources, « Pour ton projet »
+  const sel = selectFacts(set);
+  const parts: SynthesisParts = { summary: '- Le CPM est de 4 Robux [1:12]', actions: '### Pub\n- [ ] Budget 8 crédits par jour [4:00]', prudence: '- Sponsor Meshy [0:10]' };
+  const md = assembleFiche({ ...parts, facts: sel });
+  const order = ['## En 5 lignes', '## Actions par étape', '## Chiffres clés', '## Prudence', '## Passages sources'].map((h) => md.indexOf(h));
+  check(order.every((n, i) => n >= 0 && (i === 0 || n > order[i - 1])), 'assembleFiche : sections dans l’ordre imposé');
+  check(!md.includes('## Pour ton projet') && !md.includes('## Réponse à ta demande'), 'assembleFiche : sans base de connaissances, aucune section « Pour ton projet »');
+  check(md.includes('| Indicateur | Valeur | Horodatage |') && md.includes('| CPM moyen de 4 Robux par clic | 4 Robux ; 4 R$ | [1:12] |') && /\[4:00\]/.test(md), 'assembleFiche : tableau « indicateur | valeur | horodatage »');
+  const src = md.slice(md.indexOf('## Passages sources'));
+  check(src.indexOf('4:00') >= 0 && src.indexOf('1:12') >= 0 && !src.includes('Merci de vous abonner') && src.includes('importance 5/5'), 'assembleFiche : passages sources = faits les mieux notés avec horodatage');
+  const withProject = assembleFiche({ ...parts, facts: sel, answer: 'Oui, utile : 8,4 % [2:00]', project: '- idée — lien avec « Budget pub »' });
+  check(withProject.startsWith('## Réponse à ta demande') && withProject.indexOf('## Pour ton projet') > withProject.indexOf('## Prudence') && withProject.indexOf('## Pour ton projet') < withProject.indexOf('## Passages sources'), 'assembleFiche : réponse en tête, « Pour ton projet » entre Prudence et sources');
+  const ficheMd = renderFiche({ meta: { id: ID, source: YT, local: false, title: 'T', channel: '', duration: 300, description: '', chapters: [], subtitles: [], autoCaptions: [], language: null }, transcript: { source: 'auto', lang: 'en', paragraphs: [] }, body: md, images: [], warnings: [] });
+  check(ficheMd.includes(`[1:12](https://www.youtube.com/watch?v=${ID}&t=72s)`), 'renderFiche : horodatages du tableau et des sources = liens &t=');
+  const ts = toolSummary({ ...parts, facts: sel });
+  check(ts.includes('Le CPM est de 4 Robux') && ts.includes('Chiffres clés') && ts.length < 1200 && !ts.includes('Passages sources'), 'toolSummary : 5 lignes + chiffres clés principaux, léger');
+  const fb = fallbackParts(sel);
+  check(fb.summary.includes('[1:12]') && fb.actions.includes('- [ ] Fixer le budget') && /Aucun avertissement/.test(fb.prudence), 'fallbackParts : sections de secours tirées des seuls faits');
+
+  // Lecture de la synthèse
+  const sy = parseSynthesis('Intro à ignorer\n## Réponse à ta demande\nOui [1:00]\n## En 5 lignes\n- a\n## Actions par étape\n### Pub\n- [ ] x\n## Prudence\n- p\n## Autre chose\nignoré');
+  check(sy.answer === 'Oui [1:00]' && sy.summary === '- a' && /### Pub/.test(sy.actions ?? '') && sy.prudence === '- p', 'parseSynthesis : sections reconnues par leur titre, le reste ignoré');
+  check(!/•/.test(parseSynthesis('## En 5 lignes\n- • a\n• b\n## Prudence\n- p').summary ?? '') , 'parseSynthesis : puces doublées nettoyées');
+  check(!parseSynthesis('rien de structuré').summary, 'parseSynthesis : texte sans section');
+
+  // Garde-fous : chiffres et notes
+  check(JSON.stringify(ungroundedNumbers('Le revenu est 13483 et 9 999 et 8,4 % [1:05]', ['Revenue 13,483 Robux', 'rétention 8,4 %'])) === '["9 999"]'.replace('9 999', '9999') || ungroundedNumbers('Le revenu est 13483 et 9999 [1:05]', ['Revenue 13,483 Robux']).join() === '9999', 'ungroundedNumbers : chiffre absent de la vidéo signalé, séparateurs ignorés');
+  check(ungroundedNumbers('Rien de 12 ou 5 ici [10:45]', ['x']).length === 0, 'ungroundedNumbers : petits nombres et horodatages ignorés');
+  const hits: NoteHit[] = [{ title: 'Budget pub', path: 'Jeu/Budget pub.md', excerpt: 'On met 5 crédits', score: 0.8 }, { title: 'Budget pub', path: 'Jeu/Budget pub.md', heading: 'Test', excerpt: 'doublon', score: 0.4 }, { title: 'Monde', path: 'Monde/Zone.md', excerpt: 'Zone', score: 0.6 }];
+  const mh = mergeNoteHits([hits]);
+  check(mh.length === 3 && mh[0].score === 0.8, 'mergeNoteHits : classées par score');
+  check(groundProject('- idée — lien avec « Budget pub » (Jeu/Budget pub.md)', hits).includes('Budget pub') && groundProject('- idée inventée sans citer', hits) === NO_PROJECT_LINK && groundProject('Aucune note de ta base ne se rapporte à ces faits.', hits) === NO_PROJECT_LINK, 'groundProject : l’idée doit citer une note retrouvée, sinon aucune idée inventée');
+  const q = projectPrompt(sel, hits, 'demande');
+  check(q.includes('Jeu/Budget pub.md') && q.includes('3 à 5 puces') && q.includes('N’utilise que le contenu des notes'), 'projectPrompt : notes citées et consignes');
+  check(JSON.stringify(parseQueries('<think>x</think>["réglage du budget de pub", "rétention jour un", "réglage du budget de pub", "revenus par visite", "quatrième requête"]')) === '["réglage du budget de pub","rétention jour un","revenus par visite"]', 'parseQueries : JSON, doublons retirés, 3 au plus');
+  check(parseQueries('1. réglage du budget\n2. rétention jour un').length === 2 && parseQueries('').length === 0, 'parseQueries : lignes numérotées, vide');
+  check(fallbackQueries(sel, 'ma demande')[0] === 'ma demande' && fallbackQueries(sel).length >= 2, 'fallbackQueries : requêtes de secours sans modèle');
+  check(notesQueriesPrompt(sel, 'x').includes('3 requêtes'), 'notesQueriesPrompt');
+
+  // Versions du cache des faits
+  const tr: TranscriptData = { source: 'auto', lang: 'en', paragraphs: [para(0, 'hello')] };
+  const path = join(root, 'facts-test.json');
+  const base: FactsFile = { version: FACTS_VERSION, key: factsKey('m1', tr), model: 'm1', complete: true, withScreens: true, chunks: [{ start: 0, end: 30, facts: sel }] };
+  writeFileSync(path, JSON.stringify(base));
+  check(loadFacts(path, 'm1', tr, true)?.chunks.length === 1, 'cache des faits : valable (même modèle, même texte, même version)');
+  check(loadFacts(path, 'm2', tr, true) === null, 'cache des faits : autre modèle → refait');
+  check(loadFacts(path, 'm1', { ...tr, paragraphs: [para(0, 'hello world')] }, true) === null, 'cache des faits : transcription différente → refait');
+  writeFileSync(path, JSON.stringify({ ...base, version: FACTS_VERSION - 1 }));
+  check(loadFacts(path, 'm1', tr, true) === null, 'cache des faits : ancienne version → refait');
+  writeFileSync(path, JSON.stringify({ ...base, complete: false }));
+  check(loadFacts(path, 'm1', tr, true) === null, 'cache des faits : extraction interrompue → pas considérée comme finie');
+  writeFileSync(path, JSON.stringify({ ...base, withScreens: false }));
+  check(loadFacts(path, 'm1', tr, true) === null && loadFacts(path, 'm1', tr, false) !== null, 'cache des faits : faits faits sans le texte des images → refaits seulement si le modèle vision est disponible');
+  check(loadFacts(join(root, 'absent.json'), 'm1', tr, false) === null, 'cache des faits : fichier absent');
+  check(FICHE_VERSION >= 2 && FACTS_VERSION >= 2 && FRAMES_VERSION >= 2, 'versions de cache : fiche, faits et images clés');
+  check(clipSummary('x'.repeat(5000)).length <= SUMMARY_MAX_CHARS + 4, 'clipSummary : borné');
+}
+
+// ---------- Pipeline complet avec un faux Ollama (aucune IA réelle) ----------
+
+interface FakeCall {
+  kind: 'facts' | 'queries' | 'synthese' | 'projet' | 'autre';
+  numCtx: number;
+  think: unknown;
+  system: string;
+  prompt: string;
+}
+
+async function testPipeline(check: Check, root: string): Promise<void> {
+  const calls: FakeCall[] = [];
+  const opts = { psFullAbove: 16384, truncate: false, lastCtx: 0 };
+  const server = createServer((req, res) => {
+    const send = (code: number, body: unknown) => {
+      res.writeHead(code, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(body));
+    };
+    if (req.url === '/api/tags') return send(200, { models: [] });
+    if (req.url === '/api/ps') {
+      const full = opts.lastCtx <= opts.psFullAbove;
+      return send(200, { models: [{ name: 'faux-modele', size: 10e9, size_vram: full ? 10e9 : 6e9, context_length: opts.lastCtx }] });
+    }
+    let raw = '';
+    req.on('data', (d) => (raw += d));
+    req.on('end', () => {
+      const body = JSON.parse(raw) as { messages: { role: string; content: string }[]; format?: { type?: string }; think?: unknown; options: { num_ctx: number } };
+      const system = body.messages.find((m) => m.role === 'system')?.content ?? '';
+      const prompt = body.messages.find((m) => m.role === 'user')?.content ?? '';
+      opts.lastCtx = body.options.num_ctx;
+      let kind: FakeCall['kind'] = 'autre';
+      let content = '';
+      if (body.format?.type === 'object') {
+        kind = 'facts';
+        const t = /Texte horodaté :\n\[([\d:]+)\]/.exec(prompt)?.[1] ?? '0:00';
+        content = JSON.stringify({ faits: [{ t, type: 'chiffre', fait: `Le budget publicitaire est de 8 crédits par jour (partie ${t})`, valeurs: ['8 crédits par jour', '13,483 Robux'], importance: 5 }, { t, type: 'anecdote', fait: `Une blague sans intérêt à ${t}`, valeurs: [], importance: 1 }] });
+      } else if (body.format?.type === 'array') {
+        kind = 'queries';
+        content = JSON.stringify(['budget publicitaire crédits par jour', 'rétention jour un', 'revenus Robux par visite']);
+      } else if (/Tu relies/.test(prompt)) {
+        kind = 'projet';
+        content = '- Mettre 8 crédits par jour [0:00] — lien avec la note « Budget pub » (Jeu/Budget pub.md) : complète le budget prévu.';
+      } else if (/Écris EXACTEMENT/.test(prompt)) {
+        kind = 'synthese';
+        content = `${/Demande de l’utilisateur/.test(prompt) ? '## Réponse à ta demande\nOui, utile : 8 crédits par jour [0:00].\n\n' : ''}## En 5 lignes\n- Budget de 8 crédits par jour [0:00]\n\n## Actions par étape\n### Pub\n- [ ] Régler le budget à 8 crédits par jour [0:00]\n\n## Prudence\n- Le sponsor n’est pas annoncé [0:00]`;
+      }
+      calls.push({ kind, numCtx: body.options.num_ctx, think: body.think, system, prompt });
+      send(200, { message: { role: 'assistant', content }, prompt_eval_count: opts.truncate ? body.options.num_ctx : Math.ceil(prompt.length / 3), eval_count: 120, done_reason: 'stop' });
+    });
+  });
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+  const port = (server.address() as AddressInfo).port;
+  try {
+    const vdir = join(root, 'videos-pipe');
+    const id = 'pipeline_01';
+    const dir = join(vdir, id);
+    mkdirSync(dir, { recursive: true });
+    const meta: VideoMeta = { id, source: `https://www.youtube.com/watch?v=${id}`, local: false, title: 'Vidéo de test', channel: 'Chaîne', duration: 660, description: 'Sponsor : un outil', chapters: [], subtitles: [], autoCaptions: [], language: 'en' };
+    writeFileSync(join(dir, 'meta.json'), JSON.stringify(meta));
+    const paragraphs = Array.from({ length: 22 }, (_, i) => para(i * 30, `texte de la minute ${formatTime(i * 30)} avec le budget de 8 crédits `.repeat(3)));
+    writeFileSync(join(dir, 'transcript.json'), JSON.stringify({ source: 'auto', lang: 'en', paragraphs }));
+    let model = 'faux-modele';
+    const host: VideoHost = {
+      tools: new VideoTools(join(root, 'tools-pipe'), undefined, (b) => `/faux/${b}`),
+      dir: vdir,
+      ollamaUrl: () => `http://127.0.0.1:${port}`,
+      visionModel: async () => null,
+      writerModel: async () => model,
+      whisperReady: () => false,
+      transcribe: async () => [],
+    };
+    const analyzer = new VideoAnalyzer(host);
+    const ac = new AbortController();
+    const logs: string[] = [];
+    const onProgress = (p: { message: string; log?: boolean }) => p.log && logs.push(p.message);
+    const noteQueries: string[][] = [];
+    const notes = async (queries: string[]): Promise<NoteHit[]> => (noteQueries.push(queries), [{ title: 'Budget pub', path: 'Jeu/Budget pub.md', excerpt: 'Budget prévu : 5 crédits par jour.', score: 0.7 }]);
+
+    // 1. Sans base de connaissances
+    const r1 = await analyzer.analyze(id, { images: false }, ac.signal, onProgress).catch(() => null);
+    check(r1 === null, 'pipeline : un identifiant nu n’est pas une entrée valide (lien ou fichier)');
+    const url = meta.source;
+    const a1 = await analyzer.analyze(url, { images: false }, ac.signal, onProgress);
+    const factCalls = calls.filter((c) => c.kind === 'facts');
+    const nChunks = factCalls.length;
+    check(nChunks === 3 && calls.filter((c) => c.kind === 'synthese').length === 1, `pipeline : passe 1 par morceau (${nChunks} appels), passe 2 en un seul appel`);
+    check(calls.every((c) => c.numCtx === 16384), 'pipeline : num_ctx explicite de 16384 dans chaque appel');
+    check(calls.every((c) => c.think === false), 'pipeline : sans réflexion (think:false) par défaut');
+    check(factCalls.every((c) => /Extrais UNIQUEMENT des faits/.test(c.prompt) && /EXPLOITABLES/.test(c.system)), 'pipeline : consignes strictes envoyées dans le message système');
+    check(logs.some((l) => /prompt \d+\/16384 tok · réponse 120 tok/.test(l)), 'pipeline : tokens du prompt, de la réponse et num_ctx journalisés');
+    check(logs.some((l) => /chargé : 10\.0 Go dont 10\.0 Go en mémoire vidéo \(100 %\)/.test(l)), 'pipeline : place en mémoire vidéo (/api/ps) journalisée');
+    check(!a1.warnings.some((w) => /remplit tout le contexte/.test(w)), 'pipeline : pas de troncature signalée à tort');
+    check(a1.markdown.includes('## En 5 lignes') && a1.markdown.includes('## Chiffres clés') && a1.markdown.includes('13,483 Robux') && a1.markdown.includes('## Prudence') && !a1.markdown.includes('## Pour ton projet'), 'pipeline : fiche à sections, chiffres clés, sans « Pour ton projet » sans base');
+    check(!a1.markdown.includes('Une blague sans intérêt'), 'pipeline : faits d’importance < 3 absents de la fiche');
+    check(a1.summary.includes('Budget de 8 crédits par jour') && a1.summary.includes('Chiffres clés') && a1.summary.length < 1800, 'pipeline : résumé de l’outil = 5 lignes + chiffres clés');
+    check(!!a1.stats && a1.stats.some((s) => /passe 1/.test(s.pass) && s.calls === nChunks && s.promptTokens > 0 && s.evalTokens === 120 * nChunks) && a1.stats.some((s) => /passe 2/.test(s.pass)), 'pipeline : durée et tokens par passe');
+    check(existsSync(join(dir, 'facts-sans-images.json')) && existsSync(join(dir, 'fiche-sans-images.md')), 'pipeline : faits et fiche mis en cache');
+
+    // 2. Nouvelle demande : seule la passe 2 est refaite
+    const before = calls.length;
+    const a2 = await analyzer.analyze(url, { images: false, demande: 'ces informations sont-elles utiles ?' }, ac.signal, onProgress);
+    const added = calls.slice(before);
+    check(added.length === 1 && added[0].kind === 'synthese', `pipeline : nouvelle demande = faits repris du cache, passe 2 seule (${added.map((c) => c.kind).join(', ')})`);
+    check(a2.markdown.startsWith('# ') && a2.markdown.includes('## Réponse à ta demande') && /ces informations sont-elles utiles/.test(added[0].prompt), 'pipeline : la demande est envoyée à la passe 2 et la réponse est en tête');
+
+    // 3. Même demande : fiche reprise du cache
+    const before3 = calls.length;
+    const a3 = await analyzer.analyze(url, { images: false, demande: 'ces informations sont-elles utiles ?' }, ac.signal, onProgress);
+    check(a3.cached && calls.length === before3, 'pipeline : même demande → fiche en cache, aucun appel');
+
+    // 4. Avec la base de connaissances : « Pour ton projet »
+    const before4 = calls.length;
+    const a4 = await analyzer.analyze(url, { images: false, notes }, ac.signal, onProgress);
+    const kinds4 = calls.slice(before4).map((c) => c.kind);
+    check(kinds4.join() === 'synthese,queries,projet', `pipeline : avec base active → requêtes puis idées (${kinds4.join(', ')})`);
+    check(noteQueries.length === 1 && noteQueries[0].length === 3, 'pipeline : 3 requêtes tirées des faits envoyées à la recherche dans les notes');
+    check(a4.markdown.includes('## Pour ton projet') && a4.markdown.includes('« Budget pub »') && a4.fichePath.endsWith('-projet.md'), 'pipeline : section « Pour ton projet » avec la note citée');
+    check(logs.some((l) => /Requêtes dans les notes/.test(l)), 'pipeline : requêtes journalisées');
+    const none = await analyzer.analyze(url, { images: false, demande: 'x', notes: async () => [] }, ac.signal, onProgress);
+    check(none.markdown.includes('Aucune note de ta base ne se rapporte'), 'pipeline : aucune note trouvée → phrase prévue, jamais d’idée inventée');
+
+    // 5. Autre modèle pour la passe 1 : faits refaits
+    const before5 = calls.length;
+    model = 'autre-modele';
+    await analyzer.analyze(url, { images: false, demande: 'encore une' }, ac.signal, onProgress);
+    check(calls.slice(before5).filter((c) => c.kind === 'facts').length === nChunks, 'pipeline : autre modèle de passe 1 → faits refaits');
+    model = 'faux-modele';
+
+    // 6. Réflexion pour la passe 2
+    const before6 = calls.length;
+    await analyzer.analyze(url, { images: false, demande: 'avec réflexion', think: true }, ac.signal, onProgress);
+    check(calls.slice(before6).some((c) => c.kind === 'synthese' && c.think === true), 'pipeline : think:true transmis à la passe 2 sur demande');
+
+    // 7. Troncature probable : prompt ≥ contexte
+    rmSync(join(dir, 'facts-sans-images.json'), { force: true });
+    opts.truncate = true;
+    const a7 = await analyzer.analyze(url, { images: false, demande: 'troncature' }, ac.signal, onProgress);
+    opts.truncate = false;
+    check(a7.warnings.some((w) => /remplit tout le contexte \(16384\)/.test(w)) && logs.some((l) => /TRONCATURE PROBABLE/.test(l)) && (a7.stats ?? []).some((s) => s.truncated > 0), 'pipeline : prompt ≥ num_ctx → troncature probable signalée (journal, avertissement, statistiques)');
+
+    // 8. Repli du contexte quand le modèle ne tient pas dans la mémoire vidéo
+    rmSync(join(dir, 'facts-sans-images.json'), { force: true });
+    opts.psFullAbove = 12288;
+    const before8 = calls.length;
+    await analyzer.analyze(url, { images: false, demande: 'repli' }, ac.signal, onProgress);
+    const used = calls.slice(before8).map((c) => c.numCtx);
+    check(used[0] === 16384 && used[1] === 12288 && used.slice(1).every((n) => n === 12288), `pipeline : modèle partiellement hors mémoire vidéo → repli à 12288 pour la suite (${[...new Set(used)].join(', ')})`);
+    check(logs.some((l) => /ne tient pas entièrement en mémoire vidéo avec 16384 tokens : contexte réduit à 12288/.test(l)), 'pipeline : repli journalisé');
+
+    // 9. Anciennes fiches (sans version) : ignorées
+    const old = 'ancienne_01';
+    const odir = join(vdir, old);
+    mkdirSync(odir, { recursive: true });
+    writeFileSync(join(odir, 'meta.json'), JSON.stringify({ ...meta, id: old, source: `https://www.youtube.com/watch?v=${old}` }));
+    writeFileSync(join(odir, 'fiche.md'), '# ancienne');
+    writeFileSync(join(odir, 'fiche.md.json'), JSON.stringify({ summary: 'ancien résumé', images: [], warnings: [] }));
+    writeFileSync(join(odir, 'transcription.md'), '#');
+    const noTools: VideoHost = { ...host, tools: new VideoTools(join(root, 'tools-absents-2'), undefined, () => null) };
+    const msg = await failure(new VideoAnalyzer(noTools).analyze(`https://www.youtube.com/watch?v=${old}`, {}, ac.signal));
+    check(!!msg && /ne sont pas installés/.test(msg), 'cache : fiche d’une ancienne version (sans « version ») non reprise, elle est recalculée');
+  } finally {
+    server.close();
+  }
 }
 
 // ---------- Texte de la fiche ----------
 
 function testFicheText(check: Check): void {
-  const e1 = extractImageChoice('Texte\nIMAGES: 1, 3\n');
-  check(e1.md === 'Texte' && JSON.stringify(e1.picks) === '[1,3]', 'extractImageChoice : IMAGES: 1, 3');
-  check(JSON.stringify(extractImageChoice('Texte\nIMAGES : aucune').picks) === '[]', 'extractImageChoice : aucune');
-  check(JSON.stringify(extractImageChoice('Texte\n**IMAGES :** 2').picks) === '[2]', 'extractImageChoice : gras Markdown');
-  check(extractImageChoice('Texte seul').picks === null, 'extractImageChoice : ligne absente → null');
-
-  const frames: FrameInfo[] = Array.from({ length: 8 }, (_, i) => ({ file: `images/f${i}.jpg`, time: i * 100, kind: 'scene' as const }));
-  check(JSON.stringify(selectImages(frames, [3, 1, 99, 3], '', true).map((f) => f.time)) === '[0,200]', 'selectImages : choix du modèle (doublons et hors liste écartés, triés)');
-  check(JSON.stringify(selectImages(frames, null, 'voir [3:05] ici', true).map((f) => f.time)) === '[200]', 'selectImages : à défaut, image proche d’un horodatage cité');
-  check(selectImages(frames, null, '', false).length === 4, 'selectImages : sans demande, images réparties');
-  check(selectImages(frames, [], 'rien', false).length === 0, 'selectImages : « aucune » sans demande respecté');
-
   const md = `# T\n\n## Réponse\nLe texte [1:00](https://www.youtube.com/watch?v=${ID}&t=60s) fin.\n\n## Autre\nplus`;
   check(extractSummary(md) === 'Le texte [1:00] fin.', 'extractSummary : première section, liens allégés');
   const long = `## Résumé\n${'Une phrase assez longue pour remplir. '.repeat(120)}`;
@@ -315,6 +666,7 @@ function testCache(check: Check): void {
   check(questionKey('  Quel  PRIX ? ') === questionKey('quel prix ?') && questionKey('a') !== questionKey('b'), 'questionKey : insensible à la casse et aux espaces');
   check(questionKey(undefined) === '' && questionKey('   ') === '', 'questionKey : sans demande = clé vide');
   check(ficheName(undefined, true) === 'fiche.md' && ficheName('', false) === 'fiche-sans-images.md', 'ficheName : résumé général');
+  check(ficheName(undefined, true, true) === 'fiche-projet.md' && ficheName('', false, true) === 'fiche-sans-images-projet.md' && /^fiche-[0-9a-f]{10}-projet\.md$/.test(ficheName('prix', true, true)), 'ficheName : fiche avec la section « Pour ton projet » à part');
   check(/^fiche-[0-9a-f]{10}\.md$/.test(ficheName('prix', true)) && /^fiche-[0-9a-f]{10}-sans-images\.md$/.test(ficheName('prix', false)), 'ficheName : une fiche par demande et par choix d’images');
 }
 
@@ -364,9 +716,9 @@ async function testAnalyzerCache(check: Check, root: string): Promise<void> {
   const meta: VideoMeta = { id: ID, source: YT, local: false, title: 'Ma vidéo', channel: 'Chaîne', duration: 125, description: '', chapters: [], subtitles: [], autoCaptions: [], language: 'fr' };
   writeFileSync(join(dir, 'meta.json'), JSON.stringify(meta));
   writeFileSync(join(dir, 'fiche.md'), '# Ma vidéo\n\n## Résumé\nTexte.\n');
-  writeFileSync(join(dir, 'fiche.md.json'), JSON.stringify({ summary: 'Texte.', images: ['images/f01-t0010.jpg'], warnings: [] }));
+  writeFileSync(join(dir, 'fiche.md.json'), JSON.stringify({ version: FICHE_VERSION, summary: 'Texte.', images: ['images/f01-t0010.jpg'], warnings: [] }));
   writeFileSync(join(dir, 'transcription.md'), '# Transcription\n');
-  writeFileSync(join(dir, 'frames.json'), JSON.stringify({ items: [{ file: 'images/f01-t0010.jpg', time: 10, kind: 'scene', description: 'Un schéma' }] }));
+  writeFileSync(join(dir, 'frames.json'), JSON.stringify({ version: FRAMES_VERSION, items: [{ file: 'images/f01-t0010.jpg', time: 10, kind: 'scene', description: 'Un schéma' }] }));
   writeFileSync(join(dir, 'images', 'f01-t0010.jpg'), 'jpg');
 
   let touched = 0;

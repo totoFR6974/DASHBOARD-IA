@@ -536,6 +536,7 @@ function patchCard(m: ModuleInfo): void {
             else openOptions.delete(m.id);
             if (open && m.id === 'chat') renderChatOptions(b, m);
             if (open && m.id === 'semantic') void renderSemanticOptions(b);
+            if (open && m.id === 'video') void renderVideoOptions(b);
             patchCard(cache.get(m.id) ?? m);
           },
         },
@@ -556,6 +557,38 @@ function renderChatOptions(box: HTMLElement, m: ModuleInfo): void {
       'Pour ajouter, mettre à jour ou supprimer un modèle : bloc « Ajouter un modèle Ollama » juste en dessous. Le hub ne supprime un modèle que si tu le demandes et le confirmes. ',
       el('button', { type: 'button', class: 'btn ghost small', id: 'mod-chat-open-catalog', onclick: () => openOllamaCatalog() }, 'Aller au bloc ↓'),
     ),
+  );
+}
+
+/** Options de l'analyse de vidéos : modèle Ollama de la synthèse (passe 2), parmi ceux qui sont installés. */
+async function renderVideoOptions(box: HTMLElement): Promise<void> {
+  let installed: string[] = [];
+  let chosen = '';
+  try {
+    const [providers, settings] = await Promise.all([deps.hub.listProviders(), deps.hub.getSettings()]);
+    installed = (providers.find((p) => p.id === 'ollama')?.models ?? []).filter((n) => !/embed|bge-|minilm/i.test(n));
+    chosen = settings.videoSynthesisModel ?? '';
+  } catch {
+    box.replaceChildren(el('div', { class: 'muted small' }, 'État indisponible.'));
+    return;
+  }
+  const select = el(
+    'select',
+    { id: 'mod-video-synth' },
+    el('option', { value: '', selected: !chosen || !installed.includes(chosen) }, 'Le modèle de rédaction actuel (par défaut)'),
+    ...installed.map((n) => el('option', { value: n, selected: n === chosen }, n)),
+  );
+  select.addEventListener('change', async () => {
+    try {
+      const cur = await deps.hub.getSettings();
+      await deps.hub.saveSettings({ ...cur, videoSynthesisModel: select.value });
+    } catch (err) {
+      deps.toast(cleanErr(err));
+    }
+  });
+  box.replaceChildren(
+    el('label', {}, 'Modèle pour la synthèse vidéo ', select),
+    el('p', { class: 'muted small' }, 'L’extraction des faits (passe 1) utilise toujours le modèle de rédaction ; ce choix ne concerne que la synthèse finale (passe 2). Un modèle plus gros donne en général une synthèse plus fine, au prix de la vitesse et de la mémoire vidéo.'),
   );
 }
 

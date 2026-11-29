@@ -75,7 +75,8 @@ import { CancelledError, type Provider, type RunContext, type RunResult } from '
 import { JsonFile } from './store';
 import { DELEGATION_TOOLS, KNOWLEDGE_TOOLS, VIDEO_TOOLS, MCP_SERVER_NAME, McpServer, chooseNotesBase, type DelegableAgent, type DelegationResult } from './mcp-server';
 import { VideoTools } from './video-tools';
-import { formatChatFiche, formatToolResult, parseVideoCommand, VideoAnalyzer, WhisperBridge, type VideoProgress } from './video';
+import { formatChatFiche, formatToolResult, parseVideoCommand, VideoAnalyzer, WhisperBridge, type NotesSearch, type VideoProgress } from './video';
+import type { NoteHit } from './video-facts';
 import { defaultEmbedModel, EMBED_MODELS, SemanticIndex } from './semantic';
 import type { SemanticHit, SemanticStatus } from '../shared/types';
 import { defaultRoles, illustratorRole, imagePathsIn, OBSERVER_ID, observerRole, roleModel, WorkflowEngine, type TaskSpec, type WorkflowHost } from './workflows';
@@ -399,6 +400,8 @@ export class Hub {
   private whisper!: WhisperBridge;
   /** Dernière étape affichée par tâche (une ligne d'activité par étape, mise à jour au fil de l'eau). */
   private videoStages = new WeakMap<Task, string>();
+  /** Dernière ligne « 🎞 » d'une tâche = ligne de journal à garder (tokens, requêtes) : la suivante ne la remplace pas. */
+  private videoLogged = new WeakMap<Task, boolean>();
   /** Catalogue de modèles Ollama (installer n'importe quel modèle, gérer les modèles installés). */
   readonly ollamaCatalog: OllamaModels;
 
@@ -546,6 +549,7 @@ export class Hub {
       ollamaUrl: () => this.settings.ollamaUrl,
       visionModel: () => this.videoVisionModel(),
       writerModel: () => this.videoWriterModel(),
+      synthesisModel: () => this.videoSynthesisModel(),
       whisperReady: () => this.voice.status().models.some((m) => m.installedVariants.length > 0),
       transcribe: (pcm, signal) => this.whisper.request(pcm, signal),
     });
@@ -2674,24 +2678,59 @@ export class Hub {
     return wanted.find((m) => installed.includes(m)) ?? null;
   }
 
-  /** Ligne d'activité « 🎞 … » d'une tâche : une par étape, mise à jour au fil de la progression. */
+  /** Modèle choisi dans les réglages pour la synthèse vidéo (passe 2), seulement s'il est installé ; null = modèle de rédaction. */
+  private async videoSynthesisModel(): Promise<string | null> {
+    const wanted = this.settings.videoSynthesisModel?.trim();
+    if (!wanted) return null;
+    const info = (await this.listProviders()).find((p) => p.id === 'ollama');
+    return info?.models?.includes(wanted) ? wanted : null;
+  }
+
+  /**
+   * Recherche dans les notes pour la section « Pour ton projet » de la fiche vidéo : seulement si la base de connaissances
+   * (📚) de la discussion est active, sinon undefined (la section est alors absente). Par le sens, repli sur les mots-clés.
+   */
+  private videoNotesFor(conv: Conversation | undefined, baseId: string | undefined, active: boolean): NotesSearch | undefined {
+    if (!active || !baseId) return undefined;
+    const kb = this.vaults.get(baseId);
+    if (kb.missing) return undefined;
+    return async (queries) => {
+      const out: NoteHit[] = [];
+      for (const q of queries) {
+        try {
+          const hits = await this.semantic.search(baseId, kb, q, { limit: 4, refresh: true, build: true });
+          out.push(...hits.map((h) => ({ title: h.title, path: h.path, heading: h.heading, excerpt: h.excerpt, score: h.score })));
+        } catch {
+          out.push(...kb.searchNotes(q, 4, 600).map((h) => ({ title: h.title, path: h.path, excerpt: h.excerpt, score: h.score })));
+        }
+      }
+      return out;
+    };
+  }
+
+  /** Ligne d'activité « 🎞 … » d'une tâche : une par étape, mise à jour au fil de la progression (`log` : ligne gardée). */
   private noteVideoProgress(task: Task, p: VideoProgress): void {
     const text = `🎞 ${p.message}${p.total ? ` (${p.done ?? 0}/${p.total})` : ''}`;
     const last = task.activity[task.activity.length - 1];
-    if (last && last.kind === 'info' && last.text.startsWith('🎞 ') && this.videoStages.get(task) === p.stage) {
+    if (!p.log && last && last.kind === 'info' && last.text.startsWith('🎞 ') && this.videoStages.get(task) === p.stage && !this.videoLogged.get(task)) {
       last.text = text;
       last.at = Date.now();
     } else {
       task.activity.push({ at: Date.now(), kind: 'info', text });
     }
     this.videoStages.set(task, p.stage);
+    this.videoLogged.set(task, !!p.log);
     this.emit({ type: 'task', task });
   }
 
   /** Outil MCP analyser_video : la progression s'affiche dans la tâche de Claude qui l'appelle. */
   private async analyzeVideoForAgent(parentTaskId: string, cible: string, demande: string | undefined, images: boolean, signal: AbortSignal): Promise<string> {
     const parent = this.db.data.tasks.find((t) => t.id === parentTaskId);
-    const result = await this.videoAnalyzer.analyze(cible, { demande, images }, signal, (p) => {
+    // « Pour ton projet » : seulement si la discussion appelante a sa base de connaissances (📚) active.
+    const convId = parentTaskId.startsWith('live:') ? parentTaskId.slice(5) : parent?.conversationId;
+    const conv = convId ? this.db.data.conversations.find((c) => c.id === convId) : undefined;
+    const notes = this.videoNotesFor(conv, this.notesBasesForTask(parentTaskId)[0], !!(conv?.useKnowledge || this.delegation.get(parentTaskId)?.useKnowledge));
+    const result = await this.videoAnalyzer.analyze(cible, { demande, images, notes }, signal, (p) => {
       if (parent) this.noteVideoProgress(parent, p);
     });
     return formatToolResult(result);
@@ -2735,7 +2774,8 @@ export class Hub {
       let images: string[] = [];
       try {
         if (!cmd.input) throw new Error('Utilisation : /video <lien YouTube ou chemin du fichier> [ce que tu cherches dans la vidéo]');
-        const r = await this.videoAnalyzer.analyze(cmd.input, { demande: cmd.demande || undefined }, controller.signal, (p) => this.noteVideoProgress(task, p));
+        const notes = this.videoNotesFor(conv, this.vaults.forConversation(conv).id, !!conv.useKnowledge);
+        const r = await this.videoAnalyzer.analyze(cmd.input, { demande: cmd.demande || undefined, notes }, controller.signal, (p) => this.noteVideoProgress(task, p));
         task.output = formatChatFiche(r);
         images = r.images.map((i) => i.path);
         if (images.length) task.images = images;
@@ -3444,6 +3484,7 @@ export class Hub {
     if (typeof next.delegationEnabled === 'boolean') s.delegationEnabled = next.delegationEnabled;
     if (typeof next.notesSearchAllBases === 'boolean') s.notesSearchAllBases = next.notesSearchAllBases;
     if (typeof next.conversationNotes === 'boolean') s.conversationNotes = next.conversationNotes;
+    if (typeof next.videoSynthesisModel === 'string') s.videoSynthesisModel = next.videoSynthesisModel.trim().slice(0, 200);
     if (typeof next.ollamaUpdateCheck === 'boolean') s.ollamaUpdateCheck = next.ollamaUpdateCheck;
     if (typeof next.autoUpdate === 'boolean') s.autoUpdate = next.autoUpdate;
     if (typeof next.updateIncludePrerelease === 'boolean') s.updateIncludePrerelease = next.updateIncludePrerelease;

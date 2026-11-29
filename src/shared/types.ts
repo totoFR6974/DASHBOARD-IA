@@ -560,6 +560,8 @@ export interface HubSettings {
   conversationNotes: boolean;
   /** Recherche par le sens : modèle d'embeddings Ollama (défaut : bge-m3, nomic-embed-text sur un petit PC). */
   embedModel?: string;
+  /** Analyse de vidéos : modèle Ollama de la synthèse (passe 2) ; vide = le modèle de rédaction. */
+  videoSynthesisModel?: string;
   /** Discussions 📚 avec une IA locale : passages trouvés par le sens plutôt que par mots-clés (défaut : non). */
   semanticContext?: boolean;
   /** Vérifier les mises à jour au démarrage (défaut : oui). */

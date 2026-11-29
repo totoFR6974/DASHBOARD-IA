@@ -4,10 +4,12 @@
 // Pipeline (chaque étape est annulable) :
 //  1. métadonnées (yt-dlp : titre, chaîne, durée, chapitres, description courte) ;
 //  2. texte : sous-titres manuels, sinon automatiques (nettoyés des doublons « roulants »), sinon audio + Whisper ;
-//  3. images clés : vidéo ≤ 480p, détection de changement de scène (ffmpeg), dédoublonnage, 6 à 24 vignettes ;
-//  4. description des images par le modèle vision d'Ollama (agent « observateur »), avec la transcription autour ;
-//  5. condensation par le modèle de rédaction d'Ollama (map-reduce si la transcription dépasse le contexte) ;
-//  6. fiche Markdown rangée dans <données>/videos/<id>/ (cache : une nouvelle question ne relance que l'étape 5).
+//  3. images clés : vidéo ≤ 720p, images choisies là où la voix parle d'un écran (statistiques, réglages, chiffres) puis
+//     aux changements de scène (ffmpeg), 6 à 24 vignettes ;
+//  4. lecture du TEXTE des images par le modèle vision d'Ollama (il recopie, il ne décrit pas) ;
+//  5. passe 1 : faits JSON par morceau de 3 à 5 min ou par chapitre (modèle de rédaction, sans réflexion) ;
+//  6. passe 2 : faits d'importance ≥ 3, sans doublon, rangés par étape, fiche à 6 sections (tableaux écrits par le code) ;
+//  7. fiche Markdown rangée dans <données>/videos/<id>/ (cache : les faits sont gardés, une nouvelle demande ne refait que la passe 2).
 //
 // Sans Electron (testable hors de l'appli) : les fonctions pures sont exportées et vérifiées par le selftest.
 import { spawn } from 'node:child_process';
@@ -18,6 +20,46 @@ import type { TranscribeSegment } from '../shared/types';
 import { writeFileAtomic } from './atomic-write';
 import { killProcessTree, treeSpawnOptions } from './platform';
 import { toolEnv, type VideoTools } from './video-tools';
+import { formatTime, parseTimestamp, timeLink, TS, youtubeId } from './video-time';
+import {
+  assembleFiche,
+  chunkForFacts,
+  CTX_LEVELS,
+  EXTRACT_SYSTEM,
+  extractPrompt,
+  type Fact,
+  FACTS_PREDICT,
+  FACTS_SCHEMA,
+  FACTS_VERSION,
+  factLine,
+  fallbackParts,
+  fallbackQueries,
+  FICHE_VERSION,
+  type FicheSections,
+  fitFacts,
+  groundProject,
+  mergeNoteHits,
+  MIN_IMPORTANCE,
+  NO_PROJECT_LINK,
+  type NoteHit,
+  notesQueriesPrompt,
+  parseFacts,
+  parseQueries,
+  parseSynthesis,
+  projectPrompt,
+  screenCueScore,
+  type ScreenText,
+  selectFacts,
+  SYNTH_PREDICT,
+  SYNTH_PREDICT_THINK,
+  SYNTH_SYSTEM,
+  synthesisPrompt,
+  type SynthesisParts,
+  toolSummary,
+  ungroundedNumbers,
+} from './video-facts';
+
+export { formatTime, parseTimestamp, timeLink, youtubeId };
 
 // ---------- Réglages du pipeline ----------
 
@@ -27,12 +69,14 @@ export const MAX_WHISPER_SECONDS = 60 * 60;
 export const WHISPER_CHUNK_SECONDS = 300;
 /** Seuil de détection de changement de scène (ffmpeg, 0 à 1). */
 export const SCENE_THRESHOLD = 0.3;
-/** Contexte demandé à Ollama pour la condensation (tokens). */
-export const CONDENSE_CTX = 16384;
-/** Taille maximale (caractères) de la transcription + descriptions envoyées en UNE fois au rédacteur ; au-delà : map-reduce. */
-export const DIRECT_MAX_CHARS = 24000;
-/** Taille maximale d'un morceau de la phase « map » (caractères). */
-export const CHUNK_MAX_CHARS = 16000;
+/** Version du format des images clés et de leur lecture (consigne vision comprise) : la changer invalide le cache des images. */
+export const FRAMES_VERSION = 5;
+/** Largeur des images clés (pixels) : assez grande pour lire un tableau de statistiques. */
+export const FRAME_WIDTH = 1280;
+/** Hauteur maximale de la vidéo téléchargée pour en tirer des images (pixels). */
+export const VIDEO_MAX_HEIGHT = 720;
+/** Contextes du modèle vision (tokens) : une image de 1280 px en coûte environ 1 000. */
+export const VISION_CTX_LEVELS = [6144, 4096];
 /** Un paragraphe de transcription couvre environ cette durée (secondes). */
 export const PARAGRAPH_SECONDS = 30;
 /** Résumé renvoyé par l'outil MCP (caractères au plus : quelques centaines de mots). */
@@ -87,18 +131,22 @@ export interface SceneChange {
 export interface PickedFrame {
   time: number;
   score: number;
-  kind: 'scene' | 'regular';
+  /** cue = la voix parle d'un écran / de chiffres ; scene = changement de scène ; regular = complément régulier. */
+  kind: 'scene' | 'regular' | 'cue' | 'screen';
 }
 
 export interface FrameInfo {
   /** Chemin relatif au dossier de la vidéo (ex. images/f01-t0125.jpg). */
   file: string;
   time: number;
-  kind: 'scene' | 'regular';
+  kind: 'scene' | 'regular' | 'cue' | 'screen';
+  /** Texte recopié depuis l'image par le modèle vision (« Type : … / Texte : … »). */
   description?: string;
 }
 
 export interface FramesData {
+  /** Version du format (FRAMES_VERSION) : absente ou plus ancienne = images à refaire. */
+  version?: number;
   items: FrameInfo[];
   /** Modèle vision ayant décrit les images (absent tant qu'aucune description n'existe). */
   model?: string;
@@ -107,8 +155,10 @@ export interface FramesData {
 export type VideoInput = { kind: 'youtube'; id: string; url: string } | { kind: 'file'; id: string; path: string };
 
 export interface VideoProgress {
-  stage: 'preparation' | 'texte' | 'images' | 'description' | 'condensation' | 'fiche';
+  stage: 'preparation' | 'texte' | 'images' | 'description' | 'faits' | 'synthese' | 'fiche';
   message: string;
+  /** Ligne à garder telle quelle dans l'historique d'activité (tokens, contexte, requêtes) au lieu d'être remplacée par la suivante. */
+  log?: boolean;
   done?: number;
   total?: number;
 }
@@ -132,6 +182,22 @@ export interface VideoResult {
   warnings: string[];
   /** Fiche reprise du cache sans aucun calcul. */
   cached: boolean;
+  /** Durée et tokens de chaque passe (absent pour une fiche reprise du cache). */
+  stats?: PassStat[];
+}
+
+/** Durée et tokens d'une passe (somme de ses appels au modèle). */
+export interface PassStat {
+  pass: string;
+  model: string;
+  calls: number;
+  promptTokens: number;
+  evalTokens: number;
+  ms: number;
+  /** Contexte (num_ctx) du dernier appel. */
+  numCtx: number;
+  /** Appels dont le prompt remplissait tout le contexte. */
+  truncated: number;
 }
 
 /** Ce que le pipeline demande à l'hôte (le hub) : tout ce qui dépend d'Ollama, de Whisper ou des réglages. */
@@ -144,6 +210,8 @@ export interface VideoHost {
   visionModel(): Promise<string | null>;
   /** Modèle de rédaction d'Ollama (agent « rédacteur »), null s'il n'y en a pas. */
   writerModel(): Promise<string | null>;
+  /** Modèle choisi pour la synthèse (passe 2) dans les réglages ; null = le modèle de rédaction. */
+  synthesisModel?(): Promise<string | null>;
   /** La transcription locale (Whisper de la dictée) est-elle installée ? */
   whisperReady(): boolean;
   /** Transcrit un morceau d'audio PCM 16 bits, 16 kHz, mono (segments horodatés depuis 0). */
@@ -153,36 +221,23 @@ export interface VideoHost {
 export interface AnalyzeOptions {
   /** Demande de l'utilisateur (sinon : résumé structuré). */
   demande?: string;
-  /** Extraire et décrire des images clés (vrai par défaut). */
+  /** Extraire et lire des images clés (vrai par défaut). */
   images?: boolean;
+  /**
+   * Recherche dans les notes de l'utilisateur (une requête par élément, résultats classés). À fournir SEULEMENT si la
+   * base de connaissances (📚) de la discussion est active : sans elle, la section « Pour ton projet » est absente.
+   */
+  notes?: NotesSearch;
+  /** Réflexion (think) pour la passe 2. Faux par défaut (voir l'évaluation : plus lent, pas meilleur). */
+  think?: boolean;
+  /** Surcharges (évaluation) : modèle de la passe 1 et de la passe 2. */
+  factsModel?: string;
+  synthesisModel?: string;
 }
+
+export type NotesSearch = (queries: string[]) => Promise<NoteHit[]>;
 
 // ---------- Validation du lien ou du chemin ----------
-
-const YT_HOSTS = new Set(['youtube.com', 'www.youtube.com', 'm.youtube.com', 'music.youtube.com', 'youtube-nocookie.com', 'www.youtube-nocookie.com']);
-const YT_ID = /^[A-Za-z0-9_-]{11}$/;
-
-/** Identifiant d'une vidéo YouTube d'après son adresse (null si ce n'en est pas une). */
-export function youtubeId(raw: string): string | null {
-  let u: URL;
-  try {
-    u = new URL(raw);
-  } catch {
-    return null;
-  }
-  if (u.protocol !== 'https:' && u.protocol !== 'http:') return null;
-  if (u.username || u.password) return null;
-  const host = u.hostname.toLowerCase();
-  let id: string | null = null;
-  if (host === 'youtu.be') {
-    id = u.pathname.split('/').filter(Boolean)[0] ?? null;
-  } else if (YT_HOSTS.has(host)) {
-    const parts = u.pathname.split('/').filter(Boolean);
-    if (parts[0] === 'watch') id = u.searchParams.get('v');
-    else if (['shorts', 'live', 'embed', 'v'].includes(parts[0])) id = parts[1] ?? null;
-  }
-  return id && YT_ID.test(id) ? id : null;
-}
 
 export interface FsProbe {
   isFile(path: string): boolean;
@@ -239,30 +294,6 @@ export function parseVideoCommand(text: string): { input: string; demande: strin
 
 // ---------- Horodatages et liens ----------
 
-/** 125 → « 2:05 » ; 3725 → « 1:02:05 ». */
-export function formatTime(sec: number): string {
-  const t = Math.max(0, Math.floor(Number.isFinite(sec) ? sec : 0));
-  const h = Math.floor(t / 3600);
-  const m = Math.floor((t % 3600) / 60);
-  const s = t % 60;
-  return h > 0 ? `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}` : `${m}:${String(s).padStart(2, '0')}`;
-}
-
-/** « 1:02:05 » / « 2:05 » / « 45 » → secondes (NaN si invalide). */
-export function parseTimestamp(s: string): number {
-  const parts = s.trim().split(':');
-  if (!parts.length || parts.length > 3 || parts.some((p) => !/^\d+(?:\.\d+)?$/.test(p))) return NaN;
-  return parts.reduce((acc, p) => acc * 60 + Number(p), 0);
-}
-
-/** Lien YouTube qui ouvre la vidéo à cet instant (&t=…s) ; chaîne vide pour un fichier local. */
-export function timeLink(source: string, sec: number): string {
-  const id = youtubeId(source);
-  if (!id) return '';
-  return `https://www.youtube.com/watch?v=${id}&t=${Math.max(0, Math.floor(sec))}s`;
-}
-
-const TS = String.raw`(?:\d{1,2}:)?\d{1,2}:\d{2}`;
 const TS_MARK = new RegExp(String.raw`\[(${TS})(?:\s*[-–—]\s*(${TS}))?\](?!\()`, 'g');
 
 /** Les marqueurs [m:ss] (ou [m:ss-m:ss]) du texte deviennent des liens [m:ss](…&t=Ns) ; un fichier local garde le marqueur nu. */
@@ -475,96 +506,153 @@ export function frameFileName(index: number, time: number): string {
   return `images/f${String(index + 1).padStart(2, '0')}-t${String(Math.floor(time)).padStart(4, '0')}.jpg`;
 }
 
-// ---------- Découpage map-reduce ----------
+// ---------- Choix des images ----------
 
 /** Paragraphes en lignes « [m:ss] texte » (ce que lit le modèle). */
 export function transcriptLines(paragraphs: Paragraph[]): string {
   return paragraphs.map((p) => `[${formatTime(p.start)}] ${p.text}`).join('\n');
 }
 
-export interface Chunk {
-  start: number;
-  end: number;
-  text: string;
+/**
+ * Images à extraire : d'abord celles où la voix parle d'un écran (« as you can see », « here », « this is »), de
+ * statistiques, de réglages ou de chiffres (au plus 60 % du budget), puis les changements de scène les plus marqués, puis,
+ * s'il en manque, des images régulières. Deux images restent toujours espacées d'au moins `frameMinGap`.
+ */
+export function pickFrames(changes: SceneChange[], paragraphs: Paragraph[], durationSec: number, cap = frameCap(durationSec), threshold = SCENE_THRESHOLD): PickedFrame[] {
+  const dur = Math.max(0, durationSec);
+  const gap = frameMinGap(dur, cap);
+  const picked: PickedFrame[] = [];
+  const far = (t: number) => picked.every((p) => Math.abs(p.time - t) >= gap);
+  const cues = paragraphs
+    .map((p) => {
+      const { score, at } = screenCueScore(p.text);
+      // L'écran apparaît un peu après les mots qui l'annoncent.
+      const t = p.start + at * Math.max(1, p.end - p.start) + 2;
+      return { score, time: dur > 0 ? Math.min(t, Math.max(0, dur - 1)) : t };
+    })
+    .filter((c) => c.score >= 3)
+    .sort((a, b) => b.score - a.score || a.time - b.time);
+  const cueMax = Math.ceil(cap * 0.6);
+  for (const c of cues) {
+    if (picked.length >= cueMax) break;
+    if (far(c.time)) picked.push({ time: c.time, score: c.score, kind: 'cue' });
+  }
+  const scenes = pickKeyframes(changes, dur, cap, threshold).sort((a, b) => b.score - a.score || a.time - b.time);
+  for (const s of scenes) {
+    if (picked.length >= cap) break;
+    if (far(s.time)) picked.push(s);
+  }
+  return picked.sort((a, b) => a.time - b.time);
 }
 
-/** Découpe la transcription en morceaux de `maxChars` caractères au plus (un paragraphe trop long est coupé). */
-export function splitForMapReduce(paragraphs: Paragraph[], maxChars = CHUNK_MAX_CHARS): Chunk[] {
-  const chunks: Chunk[] = [];
-  let cur: Chunk | null = null;
-  const push = (p: Paragraph, line: string) => {
-    if (cur && cur.text.length + line.length + 1 <= maxChars) {
-      cur.text += `\n${line}`;
-      cur.end = Math.max(cur.end, p.end);
-    } else {
-      cur = { start: p.start, end: p.end, text: line };
-      chunks.push(cur);
-    }
+/** Nombre maximal d'instants examinés par le balayage des écrans (une image toutes les 5 s au mieux). */
+export const SWEEP_MAX_FRAMES = 120;
+/** Nombre maximal d'images d'écran (tableaux de bord, réglages) ajoutées par le balayage. */
+export const SWEEP_KEEP = 14;
+/** Saturation moyenne (0 à 255) en dessous de laquelle une image est un écran grisé d'interface (jeu et décors sont colorés). */
+export const SWEEP_MAX_SAT = 14;
+/** Luminance moyenne minimale : écarte les images noires (transitions). */
+export const SWEEP_MIN_LUMA = 20;
+
+/** Pas du balayage (secondes) : 5 s au mieux, plus large sur une longue vidéo. */
+export const sweepStep = (durationSec: number): number => Math.max(5, Math.max(0, durationSec) / SWEEP_MAX_FRAMES);
+
+export interface SweepSample {
+  time: number;
+  /** Saturation moyenne (SATAVG de ffmpeg signalstats). */
+  sat: number;
+  /** Luminance moyenne (YAVG). */
+  luma: number;
+}
+
+/** Sortie « metadata=print » de ffmpeg (signalstats) → un échantillon par image. */
+export function parseSignalStats(stdout: string): SweepSample[] {
+  const out: SweepSample[] = [];
+  let cur: Partial<SweepSample> | null = null;
+  const flush = () => {
+    if (cur && cur.time !== undefined && cur.sat !== undefined && cur.luma !== undefined) out.push(cur as SweepSample);
   };
-  for (const p of paragraphs) {
-    const line = `[${formatTime(p.start)}] ${p.text}`;
-    if (line.length <= maxChars) {
-      push(p, line);
+  for (const line of stdout.split(/\r?\n/)) {
+    const t = /pts_time:([\d.]+)/.exec(line);
+    if (t) {
+      flush();
+      cur = { time: Number(t[1]) };
       continue;
     }
-    // Paragraphe énorme (sous-titres sans ponctuation) : coupé en tranches, chacune avec son horodatage proportionnel.
-    const span = Math.max(1, p.end - p.start);
-    const n = Math.ceil(p.text.length / (maxChars - 20));
-    for (let i = 0; i < n; i++) {
-      const piece = p.text.slice(i * (maxChars - 20), (i + 1) * (maxChars - 20));
-      const t = p.start + (span * i) / n;
-      push({ start: t, end: p.start + (span * (i + 1)) / n, text: piece }, `[${formatTime(t)}] ${piece}`);
+    const k = /lavfi\.signalstats\.(SATAVG|YAVG)=([\d.]+)/.exec(line);
+    if (k && cur) {
+      if (k[1] === 'SATAVG') cur.sat = Number(k[2]);
+      else cur.luma = Number(k[2]);
     }
   }
-  return chunks;
-}
-
-/** Regroupe des notes partielles en lots de `maxChars` caractères au plus (étage intermédiaire du « reduce »). */
-export function groupNotes(notes: string[], maxChars = CHUNK_MAX_CHARS): string[] {
-  const out: string[] = [];
-  let cur = '';
-  for (const n of notes) {
-    if (cur && cur.length + n.length + 2 > maxChars) {
-      out.push(cur);
-      cur = n;
-    } else cur = cur ? `${cur}\n\n${n}` : n;
-  }
-  if (cur) out.push(cur);
+  flush();
   return out;
 }
 
-// ---------- Choix des images utiles et rendu de la fiche ----------
+/**
+ * Images d'écran à ajouter : les instants à l'écran grisé (interface web ou logiciel : tableau de bord, réglages, formulaire),
+ * ni noirs ni déjà retenus, les mieux placés d'abord (la voix parle de stats ou de chiffres à ce moment), à `minGap` s au moins.
+ */
+export function pickScreens(samples: SweepSample[], paragraphs: Paragraph[], taken: number[] = [], max = SWEEP_KEEP, minGap = 6): PickedFrame[] {
+  const cueAt = (t: number): number => {
+    const p = paragraphs.find((x) => t >= x.start && t < Math.max(x.end, x.start + 1)) ?? paragraphs.filter((x) => x.start <= t).pop();
+    return p ? screenCueScore(p.text).score : 0;
+  };
+  const ranked = samples
+    .filter((x) => x.sat <= SWEEP_MAX_SAT && x.luma >= SWEEP_MIN_LUMA && taken.every((t) => Math.abs(t - x.time) >= 4))
+    .map((x) => ({ time: x.time, score: cueAt(x.time) }))
+    .sort((a, b) => b.score - a.score || a.time - b.time);
+  const out: PickedFrame[] = [];
+  for (const r of ranked) {
+    if (out.length >= max) break;
+    if (out.every((o) => Math.abs(o.time - r.time) >= minGap)) out.push({ time: r.time, score: r.score, kind: 'screen' });
+  }
+  return out.sort((a, b) => a.time - b.time);
+}
 
-/** Extrait la ligne « IMAGES: 1, 3 » de la réponse du modèle : Markdown sans cette ligne + numéros (base 1) ; null si absente. */
-export function extractImageChoice(md: string): { md: string; picks: number[] | null } {
-  let picks: number[] | null = null;
-  const body = md
-    .split(/\r?\n/)
-    .filter((l) => {
-      const m = /^\s*\**IMAGES?\s*:\**\s*(.*)$/i.exec(l);
-      if (!m) return true;
-      picks = /aucune|^\s*$/i.test(m[1]) ? [] : (m[1].match(/\d+/g) ?? []).map(Number);
-      return false;
+/** Cette description d'image contient-elle du texte recopié (et pas seulement « Texte : aucun ») ? */
+export function hasScreenText(description: string | undefined): boolean {
+  if (!description) return false;
+  // Interface interne d'un jeu, personne, décor : pas une donnée utile (boutiques, scores, boutons du jeu).
+  const type = /Type\s*:\s*([^\n]*)/i.exec(description)?.[1] ?? '';
+  if (/^\s*(?:jeu|personne|personnage|scène|decor|décor|interface de jeu|interface du jeu|montage|image du jeu)\b/i.test(type)) return false;
+  const m = /Texte\s*:\s*([\s\S]*)$/i.exec(description);
+  const body = (m ? m[1] : description).replace(/[\s*_`>-]/g, '');
+  return body.length >= 3 && !/^(?:aucun(?:e)?|néant|rien|none|n\/a)\W*$/i.test(body);
+}
+
+/** Texte lu sur les images, dans l'intervalle [from, to[ (secondes), pour la passe 1. */
+export function screensIn(frames: FrameInfo[], from: number, to: number): ScreenText[] {
+  return frames
+    .filter((f) => f.time >= from && f.time < to && hasScreenText(f.description))
+    .map((f) => ({ time: f.time, text: (f.description ?? '').slice(0, 1500) }));
+}
+
+/** Images à joindre à la fiche : celles qui tombent près des faits les plus importants, à écran lisible d'abord (6 au plus). */
+export function pickFicheImages(frames: FrameInfo[], facts: Fact[], max = 6): FrameInfo[] {
+  const scored = frames
+    .map((f) => {
+      const near = facts.filter((x) => Math.abs(x.sec - f.time) <= 20);
+      const base = near.reduce((n, x) => n + x.importance, 0);
+      return { f, score: base > 0 ? base + (hasScreenText(f.description) ? 6 : 0) : 0 };
     })
-    .join('\n')
-    .trim();
-  return { md: body, picks };
+    .filter((x) => x.score > 0)
+    .sort((a, b) => b.score - a.score || a.f.time - b.f.time)
+    .slice(0, max)
+    .map((x) => x.f);
+  return scored.sort((a, b) => a.time - b.time);
 }
 
-/** Images à joindre : celles choisies par le modèle ; à défaut, celles proches d'un horodatage cité (ou réparties sans demande). */
-export function selectImages(frames: FrameInfo[], picks: number[] | null, md: string, hasDemande: boolean): FrameInfo[] {
-  if (picks) {
-    const chosen = [...new Set(picks)].filter((n) => n >= 1 && n <= frames.length).map((n) => frames[n - 1]);
-    if (chosen.length || !hasDemande) return chosen.sort((a, b) => a.time - b.time);
-  }
-  if (hasDemande) {
-    const cited = [...md.matchAll(new RegExp(String.raw`\[(${TS})`, 'g'))].map((m) => parseTimestamp(m[1])).filter(Number.isFinite);
-    const near = frames.filter((f) => cited.some((t) => Math.abs(f.time - t) <= 20));
-    return near.slice(0, 6);
-  }
-  const step = Math.max(1, Math.ceil(frames.length / 6));
-  return frames.filter((_, i) => i % step === 0).slice(0, 6);
+/** Coupe un texte à `max` caractères, de préférence en fin de ligne ou de phrase. */
+export function clipSummary(text: string, max = SUMMARY_MAX_CHARS): string {
+  const pick = text.replace(/\[([^\]]+)\]\((?:https?:[^)]+)\)/g, '[$1]').trim();
+  if (pick.length <= max) return pick;
+  const cut = pick.slice(0, max);
+  const end = Math.max(cut.lastIndexOf('\n'), cut.lastIndexOf('. '));
+  return `${(end > max * 0.5 ? cut.slice(0, end + 1) : cut).trim()} […]`;
 }
+
+// ---------- Rendu de la fiche ----------
 
 export interface FicheData {
   meta: VideoMeta;
@@ -676,10 +764,10 @@ export function questionKey(demande: string | undefined): string {
   return q ? createHash('sha1').update(q).digest('hex').slice(0, 10) : '';
 }
 
-/** Nom du fichier de fiche (relatif au dossier de la vidéo) pour une demande et un choix d'images. */
-export function ficheName(demande: string | undefined, images: boolean): string {
+/** Nom du fichier de fiche (relatif au dossier de la vidéo) pour une demande, un choix d'images et la section « Pour ton projet ». */
+export function ficheName(demande: string | undefined, images: boolean, projet = false): string {
   const k = questionKey(demande);
-  return `${k ? `fiche-${k}` : 'fiche'}${images ? '' : '-sans-images'}.md`;
+  return `${k ? `fiche-${k}` : 'fiche'}${images ? '' : '-sans-images'}${projet ? '-projet' : ''}.md`;
 }
 
 function readJson<T>(path: string): T | null {
@@ -758,13 +846,91 @@ function run(cmd: string, args: string[], o: { signal: AbortSignal; env: NodeJS.
 
 interface OllamaChat {
   model: string;
+  system?: string;
   prompt: string;
   images?: string[];
+  think?: boolean;
+  /** Schéma JSON (sorties structurées d'Ollama). */
+  format?: unknown;
   numCtx: number;
+  numPredict: number;
   signal: AbortSignal;
   /** Délai maximal de la requête (ms). */
   timeoutMs: number;
   temperature?: number;
+}
+
+interface ChatReply {
+  text: string;
+  promptTokens: number;
+  evalTokens: number;
+  doneReason: string;
+}
+
+/** Erreur d'Ollama ; `memory` = le modèle n'a pas pu se charger faute de mémoire (on réessaie avec un contexte plus petit). */
+class OllamaMemoryError extends Error {
+  constructor(
+    message: string,
+    readonly memory: boolean,
+  ) {
+    super(message);
+  }
+}
+
+interface LlmCall {
+  stage: VideoProgress['stage'];
+  /** Passe regroupée dans les statistiques (« passe 1 (faits) », « passe 2 (synthèse) », « images »). */
+  pass: string;
+  /** Texte court de la ligne de journal. */
+  label: string;
+  model: string;
+  system?: string;
+  prompt: string;
+  images?: string[];
+  think?: boolean;
+  format?: unknown;
+  numPredict: number;
+  temperature?: number;
+  timeoutMs: number;
+  /** Contextes essayés, du plus grand au plus petit (CTX_LEVELS par défaut). */
+  levels?: number[];
+  /** Pas de ligne de journal pour cet appel (balayage de plusieurs dizaines d'images). */
+  quiet?: boolean;
+}
+
+// ---------- Cache des faits ----------
+
+export interface FactsFile {
+  version: number;
+  /** Modèle + texte de la vidéo : un autre modèle ou une autre transcription invalide les faits. */
+  key: string;
+  model: string;
+  complete: boolean;
+  /** Du texte lu sur les images a servi à extraire ces faits. */
+  withScreens: boolean;
+  chunks: { start: number; end: number; facts: Fact[]; partial?: boolean }[];
+}
+
+interface FicheSidecar {
+  version?: number;
+  summary: string;
+  images: string[];
+  warnings: string[];
+  stats?: PassStat[];
+}
+
+export function factsKey(model: string, transcript: TranscriptData): string {
+  const text = transcript.paragraphs.map((p) => `${Math.floor(p.start)}|${p.text}`).join('\n');
+  return createHash('sha1').update(`${FACTS_VERSION}|${FRAMES_VERSION}|${model}|${text}`).digest('hex').slice(0, 16);
+}
+
+/** Faits du cache s'ils sont complets et valables pour ce modèle et cette transcription ; null sinon. */
+export function loadFacts(path: string, model: string, transcript: TranscriptData, wantScreens: boolean): FactsFile | null {
+  const f = readJson<FactsFile>(path);
+  if (!f || f.version !== FACTS_VERSION || !f.complete || !Array.isArray(f.chunks)) return null;
+  if (f.key !== factsKey(model, transcript)) return null;
+  if (wantScreens && !f.withScreens) return null;
+  return f;
 }
 
 const stripThink = (s: string) => s.replace(/<think>[\s\S]*?<\/think>/gi, '').replace(/^[\s\S]*<\/think>/i, '').trim();
@@ -796,6 +962,7 @@ export class VideoAnalyzer {
 
   private async analyzeLocked(input: VideoInput, opts: AnalyzeOptions, signal: AbortSignal, onProgress: (p: VideoProgress) => void): Promise<VideoResult> {
     const wantImages = opts.images !== false;
+    const withProject = typeof opts.notes === 'function';
     const demande = (opts.demande ?? '').trim() || undefined;
     const dir = this.dirFor(input.id);
     mkdirSync(dir, { recursive: true });
@@ -804,14 +971,14 @@ export class VideoAnalyzer {
       if (signal.aborted) throw new Error('Analyse annulée');
     };
 
-    // Fiche déjà faite pour cette demande : rien à recalculer.
-    const ficheFile = ficheName(demande, wantImages);
-    const side = readJson<{ summary: string; images: string[]; warnings: string[]; markdown?: string }>(join(dir, `${ficheFile}.json`));
+    // Fiche déjà faite pour cette demande (et dans ce format) : rien à recalculer.
+    const ficheFile = ficheName(demande, wantImages, withProject);
+    const side = readJson<FicheSidecar>(join(dir, `${ficheFile}.json`));
     const metaCached = readJson<VideoMeta>(join(dir, 'meta.json'));
-    if (side && metaCached && existsSync(join(dir, ficheFile)) && existsSync(join(dir, 'transcription.md'))) {
+    if (side && side.version === FICHE_VERSION && metaCached && existsSync(join(dir, ficheFile)) && existsSync(join(dir, 'transcription.md'))) {
       const frames = readJson<FramesData>(join(dir, 'frames.json'));
       const imgs = (side.images ?? []).map((f) => frames?.items.find((x) => x.file === f)).filter((x): x is FrameInfo => !!x && existsSync(join(dir, x.file)));
-      return this.result(dir, metaCached, demande, ficheFile, readFileSync(join(dir, ficheFile), 'utf8'), side.summary, imgs, side.warnings ?? [], true);
+      return this.result(dir, metaCached, demande, ficheFile, readFileSync(join(dir, ficheFile), 'utf8'), side.summary, imgs, side.warnings ?? [], true, side.stats);
     }
 
     const tools = this.host.tools;
@@ -820,7 +987,7 @@ export class VideoAnalyzer {
     const ffmpeg = tools.locate('ffmpeg').path!;
     const env = toolEnv(tools);
     const tmp = join(dir, 'tmp');
-    const ctx: Ctx = { input, dir, tmp, ytdlp, ffmpeg, env, signal, onProgress, warnings };
+    const ctx: Ctx = { input, dir, tmp, ytdlp, ffmpeg, env, signal, onProgress, warnings, levels: new Map(), vramChecked: new Set(), usage: new Map() };
 
     await this.checkOllama(signal);
     check();
@@ -840,16 +1007,26 @@ export class VideoAnalyzer {
       writeFileAtomic(join(dir, 'transcription.md'), renderTranscription(meta, transcript));
       check();
 
-      // 3 et 4. Images clés, puis leur description
+      const writer = await this.host.writerModel();
+      if (!writer) throw new Error('Aucun modèle de rédaction dans Ollama : installe-en un (Réglages › Modules › Modèle local de discussion).');
+      const factsModel = opts.factsModel ?? writer;
+      const synthModel = opts.synthesisModel ?? (await this.host.synthesisModel?.().catch(() => null)) ?? writer;
+      const visionAvailable = wantImages && !!(await this.host.visionModel());
+
+      // Faits déjà extraits pour cette vidéo : seule la passe 2 (la fiche) est refaite.
+      const factsPath = join(dir, wantImages ? 'facts.json' : 'facts-sans-images.json');
+      const cachedFacts = loadFacts(factsPath, factsModel, transcript, visionAvailable);
+
+      // 3 et 4. Images clés (texte recopié depuis l'écran), nécessaires seulement pour extraire les faits
       let frames: FramesData = { items: [] };
       if (wantImages) {
         const cached = readJson<FramesData>(join(dir, 'frames.json'));
-        if (cached?.items.length && cached.items.every((f) => existsSync(join(dir, f.file)))) {
+        if (cached?.version === FRAMES_VERSION && cached.items.length && cached.items.every((f) => existsSync(join(dir, f.file)))) {
           frames = cached;
           onProgress({ stage: 'images', message: 'Images clés déjà en cache.' });
-        } else {
+        } else if (!cachedFacts) {
           try {
-            frames = await this.getFrames(ctx, meta);
+            frames = await this.getFrames(ctx, meta, transcript);
           } catch (err: any) {
             if (signal.aborted) throw err;
             warnings.push(`images clés indisponibles (${err?.message ?? err}) : la fiche est faite à partir du texte seul.`);
@@ -857,29 +1034,46 @@ export class VideoAnalyzer {
           saveJson(join(dir, 'frames.json'), frames);
         }
         check();
-        frames = await this.describeFrames(ctx, meta, transcript, frames);
+        if (!cachedFacts && frames.items.length) frames = await this.describeFrames(ctx, meta, transcript, frames);
       }
 
-      // 5. Condensation
-      const model = await this.host.writerModel();
-      if (!model) throw new Error('Aucun modèle de rédaction dans Ollama : installe-en un (Réglages › Modules › Modèle local de discussion).');
-      const raw = await this.condense(ctx, model, meta, transcript, frames, demande);
-      const { md, picks } = extractImageChoice(raw);
-      const images = wantImages ? selectImages(frames.items, picks, md, !!demande) : [];
+      // Passe 1 : les faits
+      let facts: Fact[];
+      if (cachedFacts) {
+        facts = cachedFacts.chunks.flatMap((c) => c.facts);
+        onProgress({ stage: 'faits', message: `Faits déjà en cache : ${facts.length} faits.`, log: true });
+      } else facts = await this.extractFacts(ctx, factsModel, meta, transcript, frames, factsPath);
+      check();
+
+      // Passe 2 : filtre, classement par étape, rédaction
+      const selected = selectFacts(facts);
+      if (!selected.length) warnings.push('aucun fait d’importance suffisante n’a été relevé dans cette vidéo.');
+      const parts = await this.synthesize(ctx, synthModel, meta, selected, demande, opts.think === true);
+      check();
+      const project = opts.notes ? await this.projectSection(ctx, synthModel, selected, demande, opts.notes) : undefined;
+      check();
+
+      // Vérification : un chiffre de la synthèse absent de la vidéo est probablement calculé (ou inventé) par le modèle.
+      const known = [meta.title, meta.description, transcriptLines(transcript.paragraphs), ...frames.items.map((f) => f.description ?? ''), ...facts.map(factLine)];
+      const odd = ungroundedNumbers([parts.answer, parts.summary, parts.actions, parts.prudence].filter(Boolean).join('\n'), known);
+      if (odd.length) warnings.push(`chiffres de la synthèse introuvables dans la vidéo (calcul du modèle ?), à vérifier : ${odd.slice(0, 8).join(', ')}.`);
 
       // 6. Fiche
       onProgress({ stage: 'fiche', message: 'Écriture de la fiche…' });
-      const fiche = renderFiche({ meta, demande, transcript, body: md, images, warnings });
-      const summary = extractSummary(md);
+      const sections: FicheSections = { ...parts, facts: selected, ...(project ? { project } : {}) };
+      const images = wantImages ? pickFicheImages(frames.items, selected) : [];
+      const fiche = renderFiche({ meta, demande, transcript, body: assembleFiche(sections), images, warnings });
+      const summary = clipSummary(toolSummary(sections));
+      const stats = [...ctx.usage.values()];
       writeFileAtomic(join(dir, ficheFile), fiche);
-      saveJson(join(dir, `${ficheFile}.json`), { summary, images: images.map((f) => f.file), warnings });
-      return this.result(dir, meta, demande, ficheFile, fiche, summary, images, warnings, false);
+      saveJson(join(dir, `${ficheFile}.json`), { version: FICHE_VERSION, summary, images: images.map((f) => f.file), warnings, stats } satisfies FicheSidecar);
+      return this.result(dir, meta, demande, ficheFile, fiche, summary, images, warnings, false, stats);
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }
   }
 
-  private result(dir: string, meta: VideoMeta, demande: string | undefined, ficheFile: string, markdown: string, summary: string, images: FrameInfo[], warnings: string[], cached: boolean): VideoResult {
+  private result(dir: string, meta: VideoMeta, demande: string | undefined, ficheFile: string, markdown: string, summary: string, images: FrameInfo[], warnings: string[], cached: boolean, stats?: PassStat[]): VideoResult {
     return {
       id: meta.id,
       title: meta.title,
@@ -895,6 +1089,7 @@ export class VideoAnalyzer {
       images: images.map((f) => ({ path: join(dir, f.file), time: f.time, description: f.description ?? '' })),
       warnings,
       cached,
+      ...(stats?.length ? { stats } : {}),
     };
   }
 
@@ -910,7 +1105,8 @@ export class VideoAnalyzer {
     }
   }
 
-  private async chat(o: OllamaChat): Promise<string> {
+  /** Un appel à /api/chat d'Ollama, avec le contexte demandé et les compteurs de tokens renvoyés. */
+  private async chat(o: OllamaChat, retried = false): Promise<ChatReply> {
     let res: Response;
     try {
       res = await fetch(`${this.host.ollamaUrl().replace(/\/+$/, '')}/api/chat`, {
@@ -919,25 +1115,107 @@ export class VideoAnalyzer {
         body: JSON.stringify({
           model: o.model,
           stream: false,
-          think: false,
-          messages: [{ role: 'user', content: o.prompt, ...(o.images?.length ? { images: o.images } : {}) }],
-          options: { num_ctx: o.numCtx, temperature: o.temperature ?? 0.3 },
+          think: o.think ?? false,
+          ...(o.format ? { format: o.format } : {}),
+          messages: [...(o.system ? [{ role: 'system', content: o.system }] : []), { role: 'user', content: o.prompt, ...(o.images?.length ? { images: o.images } : {}) }],
+          options: { num_ctx: o.numCtx, num_predict: o.numPredict, temperature: o.temperature ?? 0.3 },
         }),
         signal: AbortSignal.any([o.signal, AbortSignal.timeout(o.timeoutMs)]),
       });
     } catch (err: any) {
       if (o.signal.aborted) throw new Error('Analyse annulée');
       if (err?.name === 'TimeoutError') throw new Error(`Le modèle « ${o.model} » n’a pas répondu à temps (${Math.round(o.timeoutMs / 60000)} min).`);
+      // Connexion coupée en cours d'appel (Ollama recharge un modèle, une autre application l'utilise) : un seul nouvel essai.
+      if (!retried) {
+        await new Promise((r) => setTimeout(r, 4000));
+        return this.chat(o, true);
+      }
       throw new Error('Ollama ne répond pas : lance-le puis réessaie.');
     }
     if (!res.ok) {
       const body = await res.text().catch(() => '');
       if (res.status === 404 || /not found/i.test(body)) throw new Error(`Le modèle « ${o.model} » n’est pas installé dans Ollama (Réglages › Modules).`);
-      throw new Error(`Ollama a répondu ${res.status}${body ? ` : ${body.slice(0, 200)}` : ''}`);
+      throw new OllamaMemoryError(`Ollama a répondu ${res.status}${body ? ` : ${body.slice(0, 200)}` : ''}`, res.status >= 500 && /memory|alloc|runner|terminated|cuda|vram|out of/i.test(body));
     }
-    const json = (await res.json().catch(() => null)) as { message?: { content?: string }; error?: string } | null;
-    if (json?.error) throw new Error(`Ollama : ${json.error}`);
-    return stripThink(json?.message?.content ?? '');
+    const json = (await res.json().catch(() => null)) as { message?: { content?: string }; error?: string; prompt_eval_count?: number; eval_count?: number; done_reason?: string } | null;
+    if (json?.error) throw new OllamaMemoryError(`Ollama : ${json.error}`, /memory|alloc|runner|terminated|cuda|vram|out of/i.test(json.error));
+    return { text: stripThink(json?.message?.content ?? ''), promptTokens: Number(json?.prompt_eval_count) || 0, evalTokens: Number(json?.eval_count) || 0, doneReason: json?.done_reason ?? '' };
+  }
+
+  /** Le modèle chargé tient-il entièrement dans la mémoire vidéo ? (/api/ps ; null si l'information manque). */
+  private async vramState(model: string, signal: AbortSignal): Promise<{ full: boolean; sizeGB: number; vramGB: number; contextLength: number } | null> {
+    try {
+      const res = await fetch(`${this.host.ollamaUrl().replace(/\/+$/, '')}/api/ps`, { signal: AbortSignal.any([signal, AbortSignal.timeout(5000)]) });
+      if (!res.ok) return null;
+      const j = (await res.json()) as { models?: { name?: string; model?: string; size?: number; size_vram?: number; context_length?: number }[] };
+      const m = (j.models ?? []).find((x) => x.name === model || x.model === model || (x.name ?? '').startsWith(`${model}:`));
+      if (!m || !m.size) return null;
+      const vram = m.size_vram ?? 0;
+      return { full: vram >= m.size * 0.98, sizeGB: m.size / 1e9, vramGB: vram / 1e9, contextLength: m.context_length ?? 0 };
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Appel du modèle avec journal : contexte explicite (le plus grand qui tient dans la mémoire vidéo, avec repli à la
+   * baisse), tokens du prompt et de la réponse relevés, troncature probable signalée (prompt ≥ contexte).
+   */
+  private async llm(ctx: Ctx, o: LlmCall): Promise<{ text: string; promptTokens: number; evalTokens: number; numCtx: number }> {
+    const levels = o.levels ?? CTX_LEVELS;
+    const note = (message: string) => ctx.onProgress({ stage: o.stage, message, log: true });
+    for (;;) {
+      if (ctx.signal.aborted) throw new Error('Analyse annulée');
+      const level = Math.min(ctx.levels.get(o.model) ?? 0, levels.length - 1);
+      const numCtx = levels[level];
+      const t0 = Date.now();
+      let r: ChatReply;
+      try {
+        r = await this.chat({ model: o.model, system: o.system, prompt: o.prompt, images: o.images, think: o.think, format: o.format, numCtx, numPredict: o.numPredict, temperature: o.temperature, signal: ctx.signal, timeoutMs: o.timeoutMs });
+      } catch (err: any) {
+        if (err instanceof OllamaMemoryError && err.memory && level < levels.length - 1) {
+          ctx.levels.set(o.model, level + 1);
+          note(`${o.model} : mémoire insuffisante avec un contexte de ${numCtx} tokens, nouvel essai avec ${levels[level + 1]}.`);
+          continue;
+        }
+        throw err;
+      }
+      const ms = Date.now() - t0;
+      const stat = ctx.usage.get(o.pass) ?? { pass: o.pass, model: o.model, calls: 0, promptTokens: 0, evalTokens: 0, ms: 0, numCtx, truncated: 0 };
+      stat.calls += 1;
+      stat.promptTokens += r.promptTokens;
+      stat.evalTokens += r.evalTokens;
+      stat.ms += ms;
+      stat.numCtx = numCtx;
+      ctx.usage.set(o.pass, stat);
+
+      // Première utilisation de ce modèle avec ce contexte : tient-il dans la mémoire vidéo ?
+      const vk = `${o.model}@${numCtx}`;
+      if (!ctx.vramChecked.has(vk)) {
+        ctx.vramChecked.add(vk);
+        const v = await this.vramState(o.model, ctx.signal);
+        if (v) {
+          note(`${o.model} chargé : ${v.sizeGB.toFixed(1)} Go dont ${v.vramGB.toFixed(1)} Go en mémoire vidéo (${Math.round((v.vramGB / v.sizeGB) * 100)} %), contexte ${v.contextLength || numCtx}.`);
+          if (!v.full && level < levels.length - 1) {
+            ctx.levels.set(o.model, level + 1);
+            note(`${o.model} ne tient pas entièrement en mémoire vidéo avec ${numCtx} tokens : contexte réduit à ${levels[level + 1]}.`);
+            continue;
+          }
+        }
+      }
+
+      const trunc = r.promptTokens > 0 && r.promptTokens >= numCtx;
+      const cut = r.doneReason === 'length';
+      if (trunc) stat.truncated += 1;
+      if (!o.quiet) note(`${o.label} · ${o.model} · prompt ${r.promptTokens}/${numCtx} tok · réponse ${r.evalTokens} tok · ${(ms / 1000).toFixed(1)} s${trunc ? ' · TRONCATURE PROBABLE du début du prompt' : ''}${cut ? ' · réponse coupée (limite de longueur)' : ''}`);
+      if (trunc) ctx.warnings.push(`${o.label} : le prompt (${r.promptTokens} tokens) remplit tout le contexte (${numCtx}) : une partie a probablement été ignorée par le modèle.`);
+      return { text: r.text, promptTokens: r.promptTokens, evalTokens: r.evalTokens, numCtx };
+    }
+  }
+
+  /** Contexte actuellement retenu pour un modèle (tokens). */
+  private numCtxFor(ctx: Ctx, model: string, levels: number[] = CTX_LEVELS): number {
+    return levels[Math.min(ctx.levels.get(model) ?? 0, levels.length - 1)];
   }
 
   // ---------- 1. Métadonnées ----------
@@ -1054,14 +1332,16 @@ export class VideoAnalyzer {
 
   // ---------- 3. Images clés ----------
 
-  private async getFrames(ctx: Ctx, meta: VideoMeta): Promise<FramesData> {
+  private async getFrames(ctx: Ctx, meta: VideoMeta, transcript: TranscriptData): Promise<FramesData> {
     const { input } = ctx;
     mkdirSync(ctx.tmp, { recursive: true });
+    // Images d'une ancienne version (plus petites) : supprimées avant d'en extraire de nouvelles.
+    rmSync(join(ctx.dir, 'images'), { recursive: true, force: true });
     mkdirSync(join(ctx.dir, 'images'), { recursive: true });
     let video: string;
     if (input.kind === 'youtube') {
-      ctx.onProgress({ stage: 'images', message: 'Téléchargement de la vidéo en basse définition (480p)…' });
-      const r = await run(ctx.ytdlp, [...ytdlpBase(ctx), '-f', 'bv*[height<=480]/b[height<=480]/worst', '-o', join(ctx.tmp, 'video.%(ext)s'), input.url], { signal: ctx.signal, env: ctx.env });
+      ctx.onProgress({ stage: 'images', message: `Téléchargement de la vidéo en définition réduite (${VIDEO_MAX_HEIGHT}p au plus)…` });
+      const r = await run(ctx.ytdlp, [...ytdlpBase(ctx), '-f', `bv*[height<=${VIDEO_MAX_HEIGHT}]/b[height<=${VIDEO_MAX_HEIGHT}]/worst`, '-o', join(ctx.tmp, 'video.%(ext)s'), input.url], { signal: ctx.signal, env: ctx.env });
       const f = readdirSync(ctx.tmp).find((x) => /^video\./.test(x) && !/\.(part|ytdl)$/.test(x));
       if (r.code !== 0 || !f) throw new Error(mapYtdlpError(r.stderr));
       video = join(ctx.tmp, f);
@@ -1071,7 +1351,8 @@ export class VideoAnalyzer {
     const scan = await run(ctx.ffmpeg, ['-hide_banner', '-nostats', '-nostdin', '-i', video, '-an', '-vf', `fps=2,scale=320:-2,select='gt(scene,${SCENE_THRESHOLD})',metadata=print:file=-`, '-f', 'null', '-'], { signal: ctx.signal, env: ctx.env });
     if (scan.code !== 0) throw new Error('ffmpeg n’a pas pu analyser la vidéo.');
     const duration = meta.duration || 0;
-    const picks = pickKeyframes(parseSceneOutput(scan.stdout), duration, frameCap(duration));
+    const base = pickFrames(parseSceneOutput(scan.stdout), transcript.paragraphs, duration, frameCap(duration));
+    const picks = [...base, ...(await this.sweepScreens(ctx, video, transcript, duration, base))].sort((x, y) => x.time - y.time);
     const items: FrameInfo[] = [];
     for (let i = 0; i < picks.length; i++) {
       if (ctx.signal.aborted) throw new Error('Analyse annulée');
@@ -1079,34 +1360,56 @@ export class VideoAnalyzer {
       ctx.onProgress({ stage: 'images', message: `Extraction des images clés : ${i + 1} sur ${picks.length}…`, done: i, total: picks.length });
       const file = frameFileName(i, p.time);
       const out = join(ctx.dir, file);
-      const r = await run(ctx.ffmpeg, ['-hide_banner', '-nostdin', '-y', '-ss', String(p.time.toFixed(2)), '-i', video, '-frames:v', '1', '-vf', "scale='min(640,iw)':-2", '-q:v', '4', out], { signal: ctx.signal, env: ctx.env });
+      const r = await run(ctx.ffmpeg, ['-hide_banner', '-nostdin', '-y', '-ss', String(p.time.toFixed(2)), '-i', video, '-frames:v', '1', '-vf', `scale='min(${FRAME_WIDTH},iw)':-2`, '-q:v', '3', out], { signal: ctx.signal, env: ctx.env });
       if (r.code === 0 && existsSync(out)) items.push({ file, time: p.time, kind: p.kind });
     }
     if (!items.length) throw new Error('aucune image n’a pu être extraite');
-    return { items };
+    return { version: FRAMES_VERSION, items };
   }
 
-  // ---------- 4. Description des images ----------
+  /**
+   * Balayage des écrans : les tableaux de bord et les réglages ne tombent pas toujours là où la voix les annonce.
+   * ffmpeg mesure la saturation d'une image toutes les ~5 s : une interface web ou logiciel est grisée, un jeu est coloré.
+   * Les écrans repérés sont ensuite lus en grand comme les autres images (aucun appel supplémentaire au modèle vision).
+   */
+  private async sweepScreens(ctx: Ctx, video: string, transcript: TranscriptData, duration: number, taken: PickedFrame[]): Promise<PickedFrame[]> {
+    if (duration < 20) return [];
+    ctx.onProgress({ stage: 'images', message: 'Recherche des écrans de statistiques et de réglages…' });
+    const step = sweepStep(duration);
+    const r = await run(ctx.ffmpeg, ['-hide_banner', '-nostats', '-nostdin', '-loglevel', 'error', '-i', video, '-an', '-vf', `fps=1/${step.toFixed(3)},scale=320:-2,signalstats,metadata=print:file=-`, '-f', 'null', '-'], { signal: ctx.signal, env: ctx.env });
+    if (r.code !== 0) {
+      ctx.warnings.push('le balayage des écrans a échoué (ffmpeg) : seules les images annoncées par la voix et les changements de scène sont lues.');
+      return [];
+    }
+    const screens = pickScreens(parseSignalStats(r.stdout), transcript.paragraphs, taken.map((p) => p.time));
+    ctx.onProgress({ stage: 'images', message: `Balayage : ${screens.length} image(s) d’écran retenue(s).`, log: true });
+    return screens;
+  }
+
+  // ---------- 4. Texte lu sur les images ----------
 
   private async describeFrames(ctx: Ctx, meta: VideoMeta, transcript: TranscriptData, frames: FramesData): Promise<FramesData> {
     const todo = frames.items.filter((f) => !f.description);
     if (!todo.length) return frames;
     const model = await this.host.visionModel();
     if (!model) {
-      ctx.warnings.push('aucun modèle vision n’est installé dans Ollama : les images clés sont jointes sans description (Réglages › Modules › Reconnaissance d’images).');
+      ctx.warnings.push('aucun modèle vision n’est installé dans Ollama : les images clés sont jointes sans lecture du texte (Réglages › Modules › Reconnaissance d’images).');
       return frames;
     }
     for (let i = 0; i < todo.length; i++) {
       if (ctx.signal.aborted) throw new Error('Analyse annulée');
       const f = todo[i];
-      ctx.onProgress({ stage: 'description', message: `Description des images : ${i + 1} sur ${todo.length}…`, done: i, total: todo.length });
-      const around = textAround(transcript.paragraphs, f.time, 45, 700);
+      ctx.onProgress({ stage: 'description', message: `Lecture du texte des images : ${i + 1} sur ${todo.length}…`, done: i, total: todo.length });
+      const around = textAround(transcript.paragraphs, f.time, 30, 600);
       const prompt =
-        `Tu regardes une image clé de la vidéo « ${meta.title} » à ${formatTime(f.time)}.\n` +
+        `Image de la vidéo « ${meta.title} » à ${formatTime(f.time)}.\n` +
         (around ? `Ce qui se dit autour de ce moment : « ${around} »\n` : '') +
-        `Décris ce que montre l'image en une ou deux phrases (personnes, schéma, diapositive, code, interface, objet…). ` +
-        `Si du texte est lisible à l'écran, recopie-le fidèlement après « Texte : » ; sinon écris « Texte : aucun ». ` +
-        `Réponds en français, sans préambule, sans rien inventer.`;
+        `Ta tâche : RECOPIER le texte visible à l'écran, pas le décrire.\n` +
+        `- Écris d'abord « Type : » et deux ou trois mots (ex. tableau de statistiques, réglages, jeu, personne, diapositive).\n` +
+        `- Puis « Texte : » et recopie TEXTUELLEMENT tout ce qui est lisible : titres, noms d'indicateurs, valeurs, unités, pourcentages, montants, dates, légendes, boutons, y compris les valeurs de comparaison (flèches, +/- , moyennes).\n` +
+        `- Si c'est un tableau ou une liste d'indicateurs, recopie-le en tableau Markdown avec les colonnes telles qu'affichées (« | Indicateur | Valeur | … »).\n` +
+        `- Un mot ou un chiffre illisible : écris « ? » à sa place, ne le devine pas.\n` +
+        `- S'il n'y a aucun texte utile : « Texte : aucun ». Ne décris ni les personnes, ni les couleurs, ni le décor.`;
       let b64: string;
       try {
         b64 = readFileSync(join(ctx.dir, f.file)).toString('base64');
@@ -1114,82 +1417,123 @@ export class VideoAnalyzer {
         continue;
       }
       try {
-        const text = await this.chat({ model, prompt, images: [b64], numCtx: 4096, signal: ctx.signal, timeoutMs: 5 * 60_000, temperature: 0.2 });
-        f.description = text.replace(/\s+/g, ' ').slice(0, 700);
+        const r = await this.llm(ctx, { stage: 'description', pass: 'images', label: `image ${i + 1}/${todo.length} (${formatTime(f.time)})`, model, prompt, images: [b64], numPredict: 1400, temperature: 0.1, timeoutMs: 5 * 60_000, levels: VISION_CTX_LEVELS });
+        f.description = r.text
+          .split(/\r?\n/)
+          .map((l) => l.replace(/[ \t]+/g, ' ').trimEnd())
+          .join('\n')
+          .replace(/\n{3,}/g, '\n\n')
+          .trim()
+          .slice(0, 1800);
         frames.model = model;
         saveJson(join(ctx.dir, 'frames.json'), frames);
       } catch (err: any) {
         if (ctx.signal.aborted) throw err;
         // Modèle absent ou Ollama arrêté : erreur franche ; un simple échec isolé ne bloque pas la fiche.
         if (/n’est pas installé|ne répond pas/.test(String(err?.message))) throw err;
-        ctx.warnings.push(`l’image à ${formatTime(f.time)} n’a pas pu être décrite (${err?.message ?? err}).`);
+        ctx.warnings.push(`l’image à ${formatTime(f.time)} n’a pas pu être lue (${err?.message ?? err}).`);
       }
     }
     return frames;
   }
 
-  // ---------- 5. Condensation ----------
+  // ---------- 5. Passe 1 : les faits ----------
 
-  private framesBlock(frames: FrameInfo[], from?: number, to?: number): string {
-    const lines: string[] = [];
-    frames.forEach((f, i) => {
-      if (from !== undefined && to !== undefined && (f.time < from || f.time > to)) return;
-      if (f.description) lines.push(`Image ${i + 1} [${formatTime(f.time)}] : ${f.description}`);
-    });
-    return lines.join('\n');
+  private async extractFacts(ctx: Ctx, model: string, meta: VideoMeta, transcript: TranscriptData, frames: FramesData, path: string): Promise<Fact[]> {
+    const chunks = chunkForFacts(transcript.paragraphs, meta.chapters, meta.duration);
+    const key = factsKey(model, transcript);
+    const prev = readJson<FactsFile>(path);
+    // Reprise d'une extraction interrompue : les morceaux déjà faits ne sont pas refaits.
+    const resume = prev && prev.version === FACTS_VERSION && prev.key === key ? prev : null;
+    const file: FactsFile = { version: FACTS_VERSION, key, model, complete: false, withScreens: frames.items.some((f) => hasScreenText(f.description)), chunks: [] };
+    ctx.onProgress({ stage: 'faits', message: `Extraction des faits : ${chunks.length} partie(s) de 3 à 5 min${meta.chapters.length >= 2 ? ' (découpage par chapitres)' : ''}.`, log: true });
+    for (let i = 0; i < chunks.length; i++) {
+      if (ctx.signal.aborted) throw new Error('Analyse annulée');
+      const c = chunks[i];
+      const done = resume?.chunks.find((x) => x.start === c.start && x.end === c.end);
+      if (done) {
+        file.chunks.push(done);
+        continue;
+      }
+      ctx.onProgress({ stage: 'faits', message: `Extraction des faits : partie ${i + 1} sur ${chunks.length} (${formatTime(c.start)}–${formatTime(c.end)})…`, done: i, total: chunks.length });
+      const prompt = extractPrompt(meta, c, screensIn(frames.items, c.start, c.end));
+      const window = { start: c.start, end: c.end };
+      const call = (temperature: number, format?: unknown) =>
+        this.llm(ctx, { stage: 'faits', pass: 'passe 1 (faits)', label: `faits ${i + 1}/${chunks.length}`, model, system: EXTRACT_SYSTEM, prompt, format, numPredict: FACTS_PREDICT, temperature, timeoutMs: 10 * 60_000 });
+      let r = await call(0.1, FACTS_SCHEMA);
+      let parsed = parseFacts(r.text, window);
+      const empty = /"faits"\s*:\s*\[\s*\]/.test(r.text);
+      const talkChars = c.paragraphs.reduce((n, p) => n + p.text.length, 0);
+      if (empty && talkChars >= 1200) {
+        // Un long passage de parole n'est presque jamais sans fait : le modèle a répondu « rien » à tort, un nouvel essai plus libre.
+        r = await call(0.5, FACTS_SCHEMA);
+        parsed = parseFacts(r.text, window);
+      } else if (!parsed.facts.length && !empty) {
+        // Réponse vide ou illisible : un seul nouvel essai, sans schéma imposé.
+        r = await call(0, undefined);
+        parsed = parseFacts(r.text, window);
+      }
+      if (parsed.partial && parsed.facts.length) ctx.warnings.push(`faits ${formatTime(c.start)}–${formatTime(c.end)} : réponse du modèle incomplète, seuls les faits complets sont gardés.`);
+      file.chunks.push({ start: c.start, end: c.end, facts: parsed.facts, ...(parsed.partial ? { partial: true } : {}) });
+      saveJson(path, file);
+    }
+    file.complete = true;
+    saveJson(path, file);
+    const facts = file.chunks.flatMap((c) => c.facts);
+    ctx.onProgress({ stage: 'faits', message: `${facts.length} faits extraits (${facts.filter((f) => f.importance >= MIN_IMPORTANCE).length} d’importance ≥ ${MIN_IMPORTANCE}).`, log: true });
+    return facts;
   }
 
-  private async condense(ctx: Ctx, model: string, meta: VideoMeta, transcript: TranscriptData, frames: FramesData, demande: string | undefined): Promise<string> {
-    const text = transcriptLines(transcript.paragraphs);
-    const imgs = this.framesBlock(frames.items);
-    const hasImgs = frames.items.length > 0;
-    const chapters = meta.chapters.length ? `Chapitres annoncés par l'auteur :\n${meta.chapters.map((c) => `[${formatTime(c.start)}] ${c.title}`).join('\n')}\n\n` : '';
-    const head = `Vidéo : « ${meta.title} »${meta.channel ? ` (${meta.channel})` : ''}, durée ${formatTime(meta.duration)}.\n`;
-    const call = (prompt: string) => this.chat({ model, prompt, numCtx: CONDENSE_CTX, signal: ctx.signal, timeoutMs: 15 * 60_000, temperature: 0.3 });
+  // ---------- 6. Passe 2 : synthèse ----------
 
-    let material: string;
-    if (text.length + imgs.length <= DIRECT_MAX_CHARS) {
-      ctx.onProgress({ stage: 'condensation', message: demande ? 'Recherche des passages pertinents…' : 'Rédaction du résumé…' });
-      material = `${chapters}Transcription horodatée :\n${text}${imgs ? `\n\nDescription des images clés :\n${imgs}` : ''}`;
-    } else {
-      // Map-reduce : notes par morceau, puis regroupement jusqu'à ce que tout tienne dans le contexte.
-      const chunks = splitForMapReduce(transcript.paragraphs);
-      const notes: string[] = [];
-      for (let i = 0; i < chunks.length; i++) {
-        if (ctx.signal.aborted) throw new Error('Analyse annulée');
-        ctx.onProgress({ stage: 'condensation', message: `Lecture de la transcription : partie ${i + 1} sur ${chunks.length}…`, done: i, total: chunks.length });
-        const c = chunks[i];
-        const chunkImgs = this.framesBlock(frames.items, c.start, c.end);
-        const task = demande
-          ? `Demande de l'utilisateur : « ${demande} »\nExtrais de cette partie UNIQUEMENT les passages utiles pour cette demande : chacun avec son horodatage [m:ss] et une phrase ou une citation exacte. S'il n'y en a aucun, réponds exactement « RIEN ».`
-          : `Résume cette partie en 4 à 8 puces, chacune avec son horodatage [m:ss] tiré de la transcription ; garde les citations marquantes entre guillemets.`;
-        const out = await call(`${head}Voici la partie ${i + 1}/${chunks.length} de la transcription (de ${formatTime(c.start)} à ${formatTime(c.end)}).\n${task}\nN'invente rien.\n\n${c.text}${chunkImgs ? `\n\nImages de cette partie :\n${chunkImgs}` : ''}`);
-        if (out && !/^\W*RIEN\W*$/i.test(out)) notes.push(`### Partie ${formatTime(c.start)}–${formatTime(c.end)}\n${out}`);
-      }
-      let level = notes;
-      while (level.join('\n\n').length > DIRECT_MAX_CHARS && level.length > 1) {
-        const groups = groupNotes(level);
-        if (groups.length >= level.length) break;
-        const merged: string[] = [];
-        for (let i = 0; i < groups.length; i++) {
-          if (ctx.signal.aborted) throw new Error('Analyse annulée');
-          ctx.onProgress({ stage: 'condensation', message: `Regroupement des notes : ${i + 1} sur ${groups.length}…`, done: i, total: groups.length });
-          merged.push(await call(`${head}Fusionne ces notes en une seule liste concise (mêmes horodatages [m:ss], sans doublon, sans rien inventer).\n\n${groups[i]}`));
-        }
-        level = merged;
-      }
-      ctx.onProgress({ stage: 'condensation', message: 'Rédaction de la fiche finale…' });
-      material = `${chapters}Notes prises sur toute la vidéo (horodatées) :\n${level.join('\n\n') || '(aucun passage trouvé)'}${imgs.length && imgs.length < 6000 ? `\n\nDescription des images clés :\n${imgs}` : ''}`;
+  private async synthesize(ctx: Ctx, model: string, meta: VideoMeta, facts: Fact[], demande: string | undefined, think: boolean): Promise<SynthesisParts> {
+    const predict = think ? SYNTH_PREDICT_THINK : SYNTH_PREDICT;
+    const budget = Math.max(3000, (this.numCtxFor(ctx, model) - 2500 - predict) * 3);
+    const fit = fitFacts(facts, budget);
+    if (fit.dropped) ctx.warnings.push(`${fit.dropped} faits de moindre importance n’ont pas été envoyés à la rédaction (contexte limité).`);
+    const fallback = fallbackParts(fit.facts);
+    if (!fit.facts.length) return fallback;
+    ctx.onProgress({ stage: 'synthese', message: demande ? 'Rédaction de la réponse et de la fiche…' : 'Rédaction de la fiche…' });
+    const prompt = synthesisPrompt({ meta, facts: fit.facts, demande });
+    let parts: SynthesisParts = {};
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const r = await this.llm(ctx, { stage: 'synthese', pass: 'passe 2 (synthèse)', label: `synthèse${attempt ? ' (2e essai)' : ''}${think ? ' avec réflexion' : ''}`, model, system: SYNTH_SYSTEM, prompt, think, numPredict: predict, temperature: attempt ? 0.1 : 0.3, timeoutMs: 20 * 60_000 });
+      parts = parseSynthesis(r.text);
+      if (parts.summary && parts.actions && parts.prudence && (!demande || parts.answer)) break;
     }
+    const missing: string[] = [];
+    if (!parts.summary) (parts.summary = fallback.summary), missing.push('En 5 lignes');
+    if (!parts.actions) (parts.actions = fallback.actions), missing.push('Actions par étape');
+    if (!parts.prudence) (parts.prudence = fallback.prudence), missing.push('Prudence');
+    if (demande && !parts.answer) missing.push('Réponse à ta demande');
+    if (missing.length) ctx.warnings.push(`le modèle n’a pas produit : ${missing.join(', ')} (remplacé par un extrait automatique des faits).`);
+    return parts;
+  }
 
-    const rules =
-      `Règles : réponds en français ; garde les horodatages au format [m:ss] (ou [h:mm:ss]) repris de la matière, sans en inventer ; ` +
-      `n'invente aucun fait absent de la matière ; reste concis.` +
-      (hasImgs ? ` Dernière ligne : « IMAGES: » suivie des numéros des images clés qui illustrent vraiment le propos (ex. « IMAGES: 2, 5 ») ou « IMAGES: aucune ».` : '');
-    const task = demande
-      ? `Demande de l'utilisateur : « ${demande} »\nProduis une fiche Markdown avec exactement ces sections :\n## Réponse\n(réponse directe et concise à la demande, avec les horodatages utiles ; si la vidéo n'y répond pas, dis-le)\n## Passages pertinents\n(une puce par passage : [m:ss] titre court — une à trois phrases ou citation exacte)`
-      : `Produis une fiche Markdown avec exactement ces sections :\n## Résumé\n(3 à 5 phrases)\n## Chapitres\n(une ligne par chapitre : [m:ss] titre — idée principale)\n## Points clés\n(5 à 10 puces, chacune avec [m:ss])\n## Citations\n(2 à 4 citations exactes entre guillemets, chacune avec [m:ss])`;
-    return call(`${head}${task}\n${rules}\n\n${material}`);
+  /** Section « Pour ton projet » : requêtes tirées des faits, recherche dans les notes, idées reliées aux notes citées. */
+  private async projectSection(ctx: Ctx, model: string, facts: Fact[], demande: string | undefined, search: NotesSearch): Promise<string> {
+    ctx.onProgress({ stage: 'synthese', message: 'Recherche dans tes notes…' });
+    let queries: string[] = [];
+    try {
+      const r = await this.llm(ctx, { stage: 'synthese', pass: 'notes', label: 'requêtes pour les notes', model, prompt: notesQueriesPrompt(facts, demande), format: { type: 'array', items: { type: 'string' } }, numPredict: 400, temperature: 0.2, timeoutMs: 5 * 60_000 });
+      queries = parseQueries(r.text);
+    } catch (err: any) {
+      if (ctx.signal.aborted) throw err;
+    }
+    if (queries.length < 2) queries = [...new Set([...queries, ...fallbackQueries(facts, demande)])].slice(0, 3);
+    ctx.onProgress({ stage: 'synthese', message: `Requêtes dans les notes : ${queries.map((q) => `« ${q} »`).join(' ; ')}`, log: true });
+    let hits: NoteHit[] = [];
+    try {
+      hits = mergeNoteHits([await search(queries)]);
+    } catch (err: any) {
+      if (ctx.signal.aborted) throw err;
+      ctx.warnings.push(`la recherche dans tes notes a échoué (${err?.message ?? err}) : section « Pour ton projet » non produite.`);
+      return NO_PROJECT_LINK;
+    }
+    ctx.onProgress({ stage: 'synthese', message: `${hits.length} extrait(s) de notes retrouvé(s).`, log: true });
+    if (!hits.length) return NO_PROJECT_LINK;
+    const r = await this.llm(ctx, { stage: 'synthese', pass: 'notes', label: 'pour ton projet', model, system: SYNTH_SYSTEM, prompt: projectPrompt(facts, hits, demande), numPredict: 1500, temperature: 0.3, timeoutMs: 10 * 60_000 });
+    return groundProject(r.text, hits);
   }
 }
 
@@ -1205,6 +1549,11 @@ interface Ctx {
   signal: AbortSignal;
   onProgress: (p: VideoProgress) => void;
   warnings: string[];
+  /** Niveau de contexte retenu par modèle (index dans CTX_LEVELS). */
+  levels: Map<string, number>;
+  /** « modèle@contexte » dont la place en mémoire vidéo a déjà été vérifiée (/api/ps). */
+  vramChecked: Set<string>;
+  usage: Map<string, PassStat>;
 }
 
 /** Options communes de yt-dlp : sans configuration ni cache de l'utilisateur, avec le ffmpeg trouvé. */
