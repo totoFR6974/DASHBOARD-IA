@@ -335,6 +335,8 @@ legend { color: var(--muted); padding: 0 6px; }
 .kn-side-head input { flex: 1; min-width: 0; }
 .kn-new-row { display: flex; flex-direction: column; gap: 6px; padding: 8px; background: var(--bg-3); border-radius: var(--radius); }
 .kn-results, .kn-tree { flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 1px; }
+/* Longues listes : sans ça, les lignes (overflow: hidden) rétrécissent jusqu'à quelques pixels au lieu de faire défiler. */
+.kn-results > *, .kn-tree > * { flex-shrink: 0; }
 .kn-section { font-size: 12px; padding: 4px 6px; }
 .kn-dir, .kn-note { padding: 4px 8px; border-radius: 6px; cursor: pointer; font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; user-select: none; }
 .kn-dir { color: var(--muted); font-weight: 600; }
