@@ -11,6 +11,7 @@ import { isAbsolute, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { randomUUID } from 'node:crypto';
 import { fakeIllustration } from './fake-image';
+import { dialogHook } from './smoke-ui';
 
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const SIGNATURE = '[faux-claude]';
@@ -592,9 +593,10 @@ export async function smokeFakeClaude(win: BrowserWindow, outDir: string, shot: 
     // 6. Clavier : F2 renomme, Suppr supprime la sélection (confirmation).
     await click('A');
     await click('D', { ctrlKey: true });
-    await js(`window.confirm = () => true; document.getElementById('conv-list').dispatchEvent(new KeyboardEvent('keydown', { key: 'Delete', bubbles: true }))`);
+    await js(`${dialogHook(true)}; document.getElementById('conv-list').dispatchEvent(new KeyboardEvent('keydown', { key: 'Delete', bubbles: true }))`);
     await wait(800);
     const leftAfterDelete = await order();
+    const delDialogs = await js(`({ asked: window.__dlgLog, native: window.__native })`);
     await click('C', { ctrlKey: true });
     await js(`(async () => { const l = document.getElementById('conv-list'); l.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); })()`);
     await click('C');
@@ -605,6 +607,7 @@ export async function smokeFakeClaude(win: BrowserWindow, outDir: string, shot: 
     const f2 = await js(`!!document.querySelector('#conv-list input.conv-rename')`);
     await js(`document.querySelector('#conv-list input.conv-rename')?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`);
     check('CL clavier : Suppr supprime les discussions sélectionnées (après confirmation), F2 lance le renommage', !leftAfterDelete.some((x: string) => /^[AD]\*?$/.test(x)) && f2, { leftAfterDelete, f2 });
+    check('CL clavier : la confirmation est une fenêtre du hub (« Supprimer ces 2 discussions ? »), aucune boîte du système', delDialogs?.asked?.length === 1 && /Supprimer ces 2 discussions/.test(delDialogs.asked[0]) && delDialogs?.native?.length === 0, delDialogs);
   }
 
   // ---------- P. Demandes d'autorisation de Claude (mode « Prudent ») : Autoriser / Toujours / Refuser ----------
@@ -837,9 +840,42 @@ export async function smokeFakeClaude(win: BrowserWindow, outDir: string, shot: 
       menu,
     );
     check(
-      'SL catégories : « Hub » (/video) en tête, puis « Claude Code »',
-      menu?.all?.[0] === '/video' && menu?.titles?.[0] === 'Hub' && menu?.titles?.[1] === 'Claude Code',
+      'SL catégories : « Hub » (/agents /aide /image /notes /video) en tête, puis « Claude Code »',
+      JSON.stringify(menu?.all?.slice(0, 5)) === JSON.stringify(['/agents', '/aide', '/image', '/notes', '/video']) && menu?.titles?.[0] === 'Hub' && menu?.titles?.[1] === 'Claude Code',
       menu,
+    );
+    // Capture du menu « / » ouvert : catégorie « Hub » en tête, au-dessus de « Claude Code ».
+    await js(`(async () => {
+      const input = document.getElementById('prompt');
+      input.focus(); input.value = '/'; input.setSelectionRange(1, 1);
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      await new Promise((r) => setTimeout(r, 400));
+      return !!document.querySelector('.slash-menu');
+    })()`);
+    await shot('fc-slash-menu-hub');
+    const hubMenu = await js(`(async () => {
+      const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+      const input = document.getElementById('prompt');
+      const type = async (v) => { input.focus(); input.value = v; input.setSelectionRange(v.length, v.length); input.dispatchEvent(new Event('input', { bubbles: true })); await sleep(300); };
+      const m = () => document.querySelector('.slash-menu');
+      const rows = () => [...m().querySelectorAll('.slash-item')].map((e) => ({ name: e.querySelector('.slash-name')?.textContent, arg: e.querySelector('.slash-arg')?.textContent ?? '', desc: e.querySelector('.slash-desc')?.textContent ?? '' }));
+      await type('/image');
+      const image = rows()[0];
+      await type('/notes');
+      const notes = rows()[0];
+      await type('/help');
+      const help = rows().map((r) => r.name);
+      await type('/agents');
+      const agents = rows().map((r) => r.name);
+      await type('');
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      return { image, notes, help, agents };
+    })()`);
+    check(
+      'SL commandes du hub : /image et /notes avec indication d’argument et description en français, « /help » retrouve /aide (alias), /agents du hub remplace celui de Claude',
+      /detoure/.test(hubMenu?.image?.arg ?? '') && /moteur d.images/.test(hubMenu?.image?.desc ?? '') && /question/.test(hubMenu?.notes?.arg ?? '') && /sans IA/.test(hubMenu?.notes?.desc ?? '') &&
+        hubMenu?.help?.[0] === '/aide' && !hubMenu?.help?.includes('/help') && JSON.stringify(hubMenu?.agents) === JSON.stringify(['/agents']),
+      hubMenu,
     );
     check(
       'SL filtre et clavier : « /co » → compact puis context, description en français, ↓ puis Tab complète, Échap ferme, étiquette « skill »',
@@ -1340,6 +1376,107 @@ export async function smokeFakeClaude(win: BrowserWindow, outDir: string, shot: 
     check('G2 annulation pendant délégation : tour de Claude interrompu (ou Claude arrêté)', !!fake3 && (interrupted || !alive(fake3.pid)), { pid: fake3?.pid, alive: alive(fake3?.pid), interrupted });
   }
 
+  // ---------- HC. Commandes du hub : /aide (/help), /agents, /notes, /image (sans Claude, sans IA) ----------
+  {
+    const startsCount = () => readLog().filter((e) => e.event === 'start').length;
+    const hcv = await newConv('FC · commandes du hub');
+    await select('FC · commandes du hub');
+    const lastReply = async (id: string) => [...((await conv(id))?.messages ?? [])].reverse().find((m: any) => m.role === 'assistant');
+    const ask = async (id: string, text: string) => {
+      const ts = await send(id, text);
+      if (ts.length) await waitDone(ts, 180);
+      await wait(500);
+      return { tasks: ts, reply: await lastReply(id) };
+    };
+    const before = startsCount();
+    const aide = await ask(hcv.id, '/aide');
+    const help = await ask(hcv.id, '/help');
+    const agents = await ask(hcv.id, '/agents');
+    check(
+      'HC /aide et /help : message « Hub » listant les commandes (une ligne chacune), sans tâche',
+      aide.tasks.length === 0 && aide.reply?.providerId === 'hub' && aide.reply?.hub === true && ['/image', '/notes', '/agents', '/video', '/aide'].every((c) => aide.reply.content.includes(c)) && help.reply?.content === aide.reply?.content,
+      aide.reply?.content,
+    );
+    check(
+      'HC /agents : liste des agents du hub avec leur IA',
+      agents.tasks.length === 0 && agents.reply?.providerId === 'hub' && /Illustrateur/.test(agents.reply?.content ?? '') && /Planificateur/.test(agents.reply?.content ?? '') && /ComfyUI/i.test(agents.reply?.content ?? ''),
+      agents.reply?.content?.slice(0, 600),
+    );
+    // Sans note correspondante, puis avec la note écrite plus haut (section C).
+    const nousage = await ask(hcv.id, '/notes');
+    const nonote = await ask(hcv.id, '/notes zzqxunique');
+    const notes = await ask(hcv.id, '/notes Quelles pommes pour la tarte ?');
+    check('HC /notes sans question : mode d’emploi', nousage.tasks.length === 0 && /Utilisation : \/notes <question>/.test(nousage.reply?.content ?? ''), nousage.reply?.content);
+    check('HC /notes sans résultat : message clair (aucun passage, ou passages les plus proches)', nonote.reply?.providerId === 'hub' && /Aucun|Notes pour/.test(nonote.reply?.content ?? ''), nonote.reply?.content);
+    check(
+      'HC /notes avec la note « tarte aux pommes » : passage et note d’origine affichés, sans IA',
+      notes.tasks.length === 1 && notes.reply?.hub === true && /tarte-aux-pommes/.test(notes.reply?.content ?? '') && /Boskoop/.test(notes.reply?.content ?? ''),
+      notes.reply?.content,
+    );
+    const imgUsage = await ask(hcv.id, '/image');
+    check('HC /image sans description : mode d’emploi', imgUsage.tasks.length === 0 && /Utilisation : \/image/.test(imgUsage.reply?.content ?? '') && /--detoure/.test(imgUsage.reply?.content ?? ''), imgUsage.reply?.content);
+    check('HC aucune de ces commandes n’a appelé Claude (0 nouveau démarrage du faux Claude)', startsCount() === before,  { before, after: startsCount() });
+
+    // Contexte : les messages du hub ne sont pas transmis à Claude ensuite.
+    const [follow] = await waitDone(await send(hcv.id, 'bonjour après les commandes du hub'), 120);
+    const fstart = lastStart();
+    check(
+      'HC les réponses du hub ne sont pas du contexte pour Claude (ni /aide, ni /agents, ni /notes dans son prompt)',
+      follow?.status === 'done' && !/Commandes du hub|Agents du hub|tarte-aux-pommes|Utilisation : \/notes|\/image|\/agents|\/aide|\/help|\/notes/.test(JSON.stringify(fstart?.prompt ?? '')),
+      { status: follow?.status, prompt: String(fstart?.prompt ?? '').slice(0, 300) },
+    );
+
+    // Affichage : étiquette « Hub » (pas de modèle), puis capture.
+    await select('FC · commandes du hub');
+    const hcUi = await js(`(async () => {
+      await new Promise((r) => setTimeout(r, 300));
+      const tags = [...document.querySelectorAll('#messages .tag.p-hub')].map((t) => t.textContent);
+      const head = document.querySelector('#messages .reply-head .tag.p-hub')?.parentElement?.textContent ?? '';
+      const m = document.getElementById('messages');
+      return { tags, head, rows: document.querySelectorAll('#messages .msg.assistant').length };
+    })()`);
+    check('HC interface : réponses signées « Hub » (sans libellé de modèle)', hcUi?.tags?.length >= 5 && hcUi.tags.every((t: string) => t === 'Hub') && !/par défaut/.test(hcUi.head), hcUi);
+    await js(`(() => { const m = document.getElementById('messages'); const aide = [...m.querySelectorAll('.msg.assistant')].find((e) => /Commandes du hub/.test(e.textContent)); aide?.scrollIntoView({ block: 'start' }); })()`);
+    await wait(600);
+    await shot('fc-hub-commandes');
+
+    // Sans Claude dans la discussion : les commandes marchent aussi.
+    const noClaude = await js(`(async () => {
+      const c = await window.hub.createConversation({ participants: [{ providerId: 'comfyui' }] });
+      return { id: c.id, parts: c.participants.map((p) => p.providerId) };
+    })()`);
+    const nc = await ask(noClaude.id, '/agents');
+    check('HC sans Claude dans la discussion : /agents répond quand même', noClaude.parts.join() === 'comfyui' && nc.reply?.providerId === 'hub' && /Agents du hub/.test(nc.reply?.content ?? ''), { parts: noClaude.parts, reply: nc.reply?.content?.slice(0, 120) });
+
+    // /image : moteur simulé ou réel (mode choisi en B). Image simple puis détourée.
+    const img1 = await ask(hcv.id, '/image un petit robot rouge, fond uni');
+    const t1 = (await tasks()).find((t) => t.id === img1.tasks[0]);
+    check(
+      'HC /image <description> : une tâche du moteur d’images, une image dans la discussion',
+      img1.tasks.length === 1 && t1?.providerId === 'comfyui' && t1?.status === 'done' && (img1.reply?.images?.length ?? 0) === 1 && existsSync(img1.reply.images[0]),
+      { status: t1?.status, error: t1?.error, images: img1.reply?.images },
+    );
+    const img2 = await ask(hcv.id, '/image --detoure un petit robot rouge, fond uni');
+    const t2 = (await tasks()).find((t) => t.id === img2.tasks[0]);
+    check(
+      'HC /image --detoure <description> : image + version détourée (-detoure.png), sans le mot-clé dans le prompt',
+      t2?.status === 'done' && (img2.reply?.images ?? []).some((x: string) => x.toLowerCase().endsWith('-detoure.png')) && !/--detoure/.test(t2?.prompt ?? ''),
+      { status: t2?.status, error: t2?.error, images: img2.reply?.images, prompt: t2?.prompt },
+    );
+    // Moteur d'images indisponible : message qui dit quoi faire.
+    const savedFake = process.env.HUB_FAKE_IMAGE;
+    delete process.env.HUB_FAKE_IMAGE;
+    const comfyNow = (await providers()).find((p) => p.id === 'comfyui');
+    if (comfyNow && !comfyNow.available) {
+      const noImg = await ask(hcv.id, '/image un chat');
+      check('HC /image sans moteur d’images prêt : message qui explique quoi faire', noImg.tasks.length === 0 && /moteur d.images n.est pas prêt/.test(noImg.reply?.content ?? '') && /Réglages/.test(noImg.reply?.content ?? ''), noImg.reply?.content);
+    } else {
+      console.log('FAKECLAUDE HC /image sans moteur : non testé (un vrai ComfyUI est installé et prêt sur ce PC)');
+    }
+    if (savedFake !== undefined) process.env.HUB_FAKE_IMAGE = savedFake;
+    await providers();
+  }
+
   // ---------- F. Erreurs : messages en français ----------
   {
     const c = await newConv('FC · erreurs');
@@ -1365,6 +1502,35 @@ export async function smokeFakeClaude(win: BrowserWindow, outDir: string, shot: 
     check('F non connecté (auth status) : Claude indisponible avec explication', p1?.available === false && /NON CONNECTÉ/.test(p1.detail), p1?.detail);
     const refused = await js(`window.hub.sendMessage(${JSON.stringify(c.id)}, 'test').then(() => 'envoyé', (e) => String(e && e.message || e))`);
     check('F non connecté : envoi refusé avec un message en français', /indisponible|Aucune des IA/.test(refused), refused);
+    await select('FC · erreurs');
+    const toastUi = await js(`(async () => {
+      ${dialogHook(true)};
+      const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+      const input = document.getElementById('prompt');
+      input.focus();
+      input.value = 'test du message d erreur';
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+      await sleep(900);
+      const read = () => [...document.querySelectorAll('#toast-stack .toast')].map((t) => ({ text: t.textContent, cls: t.className, role: t.getAttribute('role') }));
+      const shown = read();
+      const stack = document.getElementById('toast-stack');
+      const live = { role: stack?.getAttribute('role'), aria: stack?.getAttribute('aria-live') };
+      const color = shown.length ? getComputedStyle(document.querySelector('#toast-stack .toast')).color : '';
+      return { shown, live, color, native: window.__native, saved: input.value };
+    })()`);
+    await shot('fc-toast-erreur');
+    const toastClosed = await js(`(async () => {
+      document.querySelector('#toast-stack .toast')?.click();
+      await new Promise((r) => setTimeout(r, 500));
+      return document.querySelectorAll('#toast-stack .toast').length;
+    })()`);
+    check(
+      'F message d’erreur : un toast rouge (role=alert, zone aria-live) apparaît dans la page, aucune alerte du système, le texte tapé est gardé, un clic le ferme',
+      toastUi?.shown?.length === 1 && /toast-error/.test(toastUi.shown[0].cls) && toastUi.shown[0].role === 'alert' && /indisponible|Aucune des IA/.test(toastUi.shown[0].text) &&
+        toastUi?.live?.aria === 'polite' && toastUi?.live?.role === 'status' && toastUi?.native?.length === 0 && toastUi?.saved === 'test du message d erreur' && toastClosed === 0,
+      { toastUi, toastClosed },
+    );
     process.env.HUB_FAKE_CLAUDE_AUTH = 'old';
     const p2 = (await providers()).find((p) => p.id === 'claude');
     check('F ancienne version sans « auth status » : Claude reste disponible', p2?.available === true, p2?.detail);

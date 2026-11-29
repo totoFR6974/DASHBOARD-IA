@@ -6,6 +6,7 @@ import { net, session, type BrowserWindow, type WebContents } from 'electron';
 import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { WebPanels } from './web-panels';
+import { dialogHook } from './smoke-ui';
 
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -138,35 +139,37 @@ export async function smokeWebLogout(
   check('pastille ChatGPT verte avec le faux jeton', await waitPill('chatgpt', true));
   check('pastille Gemini verte avec le faux cookie Google', await waitPill('gemini', true));
 
-  // 3. Réglages : capture avant, puis clic sur « Se déconnecter » de ChatGPT (la confirmation est acceptée par le test).
+  // 3. Réglages : capture avant, puis clic sur « Se déconnecter » de ChatGPT (la question du hub est une fenêtre `.dlg`, acceptée par le test).
   await js(`document.querySelector('[data-view="settings"]').click()`);
   await wait(1500);
   await js(`document.getElementById('webaccount-settings')?.scrollIntoView({ block: 'center' })`);
   await wait(400);
   await shot('weblogout-1-reglages-avant');
+  await js(dialogHook(true));
   const clicked = await js(`(() => {
     window.__hbMax = 0; let last = performance.now();
     setInterval(() => { const n = performance.now(); window.__hbMax = Math.max(window.__hbMax, n - last); last = n; }, 50);
-    window.__hubConfirm = null;
-    window.confirm = (m) => { window.__hubConfirm = String(m); return true; };
+    window.__dlgLog = [];
     const b = document.querySelector('[data-web-logout="chatgpt"]');
     if (!b) return false;
     setTimeout(() => b.click(), 50);
-    return String(window.confirm).slice(0, 40);
+    return 'bouton cliqué';
   })()`);
-  console.log(`confirm remplacé : ${clicked}`);
+  console.log(`clic : ${clicked}`);
   check('bouton « Se déconnecter » de ChatGPT présent dans les Réglages', !!clicked);
   const t0 = Date.now();
   // Début : l'ancienne page est détruite en premier ; fin : plus aucune déconnexion en cours.
   while (!wc.isDestroyed() && Date.now() - t0 < 10000) await wait(50);
   while (isBusy() && Date.now() - t0 < 20000) await wait(50);
   console.log(`Effacement terminé en ${Date.now() - t0} ms`);
-  const confirmText: string | null = await js('window.__hubConfirm');
+  const confirmText: string | null = (await js('window.__dlgLog[0] ?? null')) ?? null;
   // Aucune boîte bloquante (alert) ne doit suivre la déconnexion : le fil de l'interface reste fluide.
   const hbMax = Math.round(await js('window.__hbMax'));
   check('interface jamais bloquée pendant la déconnexion', hbMax < 2000, `plus long blocage : ${hbMax} ms`);
   console.log(`Confirmation affichée : ${JSON.stringify(confirmText)}`);
   check('confirmation demandée avant d’effacer', !!confirmText && confirmText.includes('Se déconnecter de ChatGPT'));
+  const nativeCalls = await js('window.__native');
+  check('aucune boîte de dialogue du système', Array.isArray(nativeCalls) && nativeCalls.length === 0, JSON.stringify(nativeCalls));
 
   // 4. Juste après l'effacement (avant que la page de connexion n'ait reposé ses propres cookies).
   const cookiesAfter = await ses.cookies.get({});

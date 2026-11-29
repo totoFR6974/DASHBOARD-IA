@@ -30,7 +30,7 @@ const FR: Record<string, string> = {
   autocompact: 'Règle le seuil du résumé automatique',
   fast: 'Active ou désactive le mode rapide',
   mcp: 'Serveurs MCP de la session',
-  agents: 'Sous-agents disponibles',
+  agents: 'Liste les agents du hub et ce que fait chacun (sans IA)',
   doctor: 'Diagnostic de l’installation de Claude Code',
   config: 'Réglages de Claude Code',
   advisor: 'Demande l’avis d’un modèle plus puissant',
@@ -42,13 +42,25 @@ const FR: Record<string, string> = {
   'update-config': 'Modifie les réglages de Claude Code (settings.json)',
   run: 'Lance l’application du projet pour voir un changement',
   video: 'Analyse une vidéo en local (YouTube ou fichier) et en fait une fiche légère : texte horodaté et images clés',
+  image: 'Génère une image avec le moteur d’images local ; avec --detoure, elle est aussi détourée (fond transparent)',
+  notes: 'Cherche par le sens dans tes notes et montre les passages trouvés avec leur note (sans IA)',
+  aide: 'Affiche la liste des fonctions du hub, une ligne chacune',
 };
 
 /**
  * Commandes du hub lui-même (exécutées par le hub, pas par Claude) : toujours proposées, même sans Claude dans la
  * discussion. Sur le nom d'une commande de Claude, c'est celle du hub qui prime.
  */
-const LOCAL_COMMANDS: ClaudeCommand[] = [{ name: 'video', description: FR.video, argumentHint: '<lien YouTube> [ce que tu cherches]', builtin: true }];
+const LOCAL_COMMANDS: ClaudeCommand[] = [
+  { name: 'image', description: FR.image, argumentHint: '[--detoure] <description de l’image>', builtin: true },
+  { name: 'notes', description: FR.notes, argumentHint: '<ta question>', builtin: true },
+  { name: 'agents', description: FR.agents, builtin: true },
+  { name: 'aide', description: FR.aide, aliases: ['help'], builtin: true },
+  { name: 'video', description: FR.video, argumentHint: '<lien YouTube> [ce que tu cherches]', builtin: true },
+];
+
+/** Noms pris par le hub (y compris alias) : la commande de Claude du même nom n'est pas proposée. */
+const LOCAL_NAMES = new Set(LOCAL_COMMANDS.flatMap((l) => [l.name, ...(l.aliases ?? [])]));
 
 /** Origine indiquée par Claude à la fin de la description (« (user) », « (plugin …) ») : retirée, gardée comme étiquette. */
 function split(c: ClaudeCommand): { text: string; skill: boolean } {
@@ -160,7 +172,7 @@ export function attachSlashMenu(opts: SlashMenuOptions): SlashMenu {
     const claude = claudeOn ? commands ?? [] : [];
     // Deux catégories : les commandes du hub d'abord, puis celles de Claude Code (index commun pour le clavier).
     const hub = rankCommands(LOCAL_COMMANDS, q);
-    const cc = claudeOn ? rankCommands(claude.filter((c) => !LOCAL_COMMANDS.some((l) => l.name === c.name)), q) : [];
+    const cc = claudeOn ? rankCommands(claude.filter((c) => !LOCAL_NAMES.has(c.name)), q) : [];
     shown = [...hub, ...cc];
     index = Math.min(index, Math.max(0, shown.length - 1));
     const heading = (text: string) => {
@@ -257,7 +269,7 @@ export function attachSlashMenu(opts: SlashMenuOptions): SlashMenu {
       } else if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey)) {
         const c = shown[index];
         // Entrée sur une commande déjà tapée en entier : on laisse partir le message.
-        if (e.key === 'Enter' && input.value === `/${c.name}`) return close();
+        if (e.key === 'Enter' && (input.value === `/${c.name}` || (c.aliases ?? []).some((al) => input.value === `/${al}`))) return close();
         stop();
         complete(c);
       }

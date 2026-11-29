@@ -1,6 +1,6 @@
 // Test visuel des coffres liés (`--smoke=linked`, avec HUB_SMOKE_DIR=smoke-linked et HUB_DATA_DIR vers un dossier de test).
 // Aucune IA appelée. Le « coffre existant » est un faux coffre Obsidian créé à côté du dossier de test ; la boîte de
-// dialogue native est remplacée par HUB_SMOKE_PICK (smoke uniquement) et confirm() est simulé dans la page.
+// dialogue native est remplacée par HUB_SMOKE_PICK (smoke uniquement) et les questions du hub (fenêtres `.dlg`) reçoivent une réponse automatique.
 // 1. Réglages › Base de connaissances › « Ajouter un coffre existant… » : fenêtre (nom proposé = nom du dossier,
 //    coffre Obsidian détecté, nombre de notes), nom modifié, ajout ; rien n'est écrit dans le coffre ;
 // 2. onglet Connaissances : badges « coffre lié » / « lecture seule », bandeau, aucune création ni édition ;
@@ -10,6 +10,7 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import type { Hub } from './hub';
+import { dialogHook } from './smoke-ui';
 
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -45,8 +46,8 @@ export async function smokeLinked(outDir: string, shot: (name: string) => Promis
   check(!!process.env.HUB_OBSIDIAN_CONFIG && process.env.HUB_OBSIDIAN_CONFIG.startsWith(outDir), 'obsidian.json de test isolé');
   process.env.HUB_SMOKE_PICK = vault;
 
-  // Remplace confirm() de la page : mémorise le texte et répond selon window.__confirmAnswer.
-  await js(`(() => { window.__confirms = []; window.__confirmAnswer = true; window.alert = (m) => { window.__alerts.push(String(m)); }; window.__alerts = []; window.confirm = (m) => { window.__confirms.push(String(m)); return window.__confirmAnswer; }; return true; })()`);
+  // Les questions du hub sont des fenêtres `.dlg` : répondues par le test (window.__dlgAnswer), texte noté dans __dlgLog.
+  await js(dialogHook(true));
 
   // ---------- 1. Ajout depuis les Réglages ----------
   console.log('Ajout depuis Réglages');
@@ -181,19 +182,19 @@ export async function smokeLinked(outDir: string, shot: (name: string) => Promis
   console.log('Autoriser le hub à écrire');
   const w = await js(`(async () => {
     const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-    window.__confirms = [];
+    window.__dlgLog = [];
     document.querySelector('.tabs button[data-view="settings"]').click();
     for (let i = 0; i < 60 && !document.querySelector('.lv-writable'); i++) await sleep(150);
     await sleep(500);
-    window.__confirmAnswer = false;
+    window.__dlgAnswer = false;
     const c = document.querySelector('.lv-writable');
     c.click();
     await sleep(500);
-    const refused = { checked: document.querySelector('.lv-writable').checked, asked: window.__confirms.length };
-    window.__confirmAnswer = true;
+    const refused = { checked: document.querySelector('.lv-writable').checked, asked: window.__dlgLog.length };
+    window.__dlgAnswer = true;
     document.querySelector('.lv-writable').click();
     await sleep(800);
-    return { refused, msg: window.__confirms[window.__confirms.length - 1], checked: document.querySelector('.lv-writable').checked };
+    return { refused, msg: window.__dlgLog[window.__dlgLog.length - 1], checked: document.querySelector('.lv-writable').checked };
   })()`);
   console.log(`Écriture : ${JSON.stringify({ refused: w?.refused, checked: w?.checked })}`);
   check(w?.refused?.asked === 1 && w?.refused?.checked === false, 'confirmation demandée ; refusée → la case reste décochée');
@@ -214,12 +215,12 @@ export async function smokeLinked(outDir: string, shot: (name: string) => Promis
   const afterRemoveBefore = snapshot(moved);
   const rem = await js(`(async () => {
     const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-    window.__confirms = [];
-    window.__confirmAnswer = false;
+    window.__dlgLog = [];
+    window.__dlgAnswer = false;
     [...document.querySelectorAll('.lv-item button')].find((b) => b.textContent === 'Retirer').click();
     await sleep(500);
-    const cancelled = { asked: window.__confirms.length, text: window.__confirms[0] };
-    window.__confirmAnswer = true;
+    const cancelled = { asked: window.__dlgLog.length, text: window.__dlgLog[0] };
+    window.__dlgAnswer = true;
     [...document.querySelectorAll('.lv-item button')].find((b) => b.textContent === 'Retirer').click();
     for (let i = 0; i < 60 && document.querySelector('.lv-item'); i++) await sleep(150);
     await sleep(500);
@@ -231,6 +232,8 @@ export async function smokeLinked(outDir: string, shot: (name: string) => Promis
   check(rem?.left === 0 && !hub.listKnowledgeBases().some((b) => b.linked), 'coffre oublié par le hub');
   check(JSON.stringify(snapshot(moved)) === JSON.stringify(afterRemoveBefore) && readFileSync(join(moved, 'Recettes', 'Tarte.md'), 'utf8').includes('cannelle'), 'les fichiers du coffre sont intacts après le retrait');
   await shot('lv-8-retire');
+  const nat = await js(`window.__native`);
+  check(Array.isArray(nat) && nat.length === 0, 'aucune boîte de dialogue du système (alert / confirm / prompt)');
 
   await wait(200);
   console.log(`LINKED vérification : ${failures ? `ÉCHEC (${failures})` : 'OK'}`);

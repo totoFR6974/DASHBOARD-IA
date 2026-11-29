@@ -10,6 +10,7 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Conversation, MobileState, Task } from '../shared/types';
 import type { Hub } from './hub';
+import { dialogHook } from './smoke-ui';
 import type { MobileServer } from './mobile-server';
 import { accentVars } from '../shared/appearance';
 
@@ -37,8 +38,8 @@ export async function smokeMobile(win: BrowserWindow, outDir: string, shot: (nam
   };
 
   // ---------- 1. Réglages ----------
+  await js(dialogHook(true));
   await js(`(async () => {
-    window.confirm = () => true;
     document.querySelector('.tabs button[data-view="settings"]')?.click();
     await new Promise((r) => setTimeout(r, 600));
     document.getElementById('mobile-settings')?.scrollIntoView();

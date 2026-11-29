@@ -2,6 +2,7 @@
 // Aucun champ n'a d'attribut name : rien n'entre dans le formulaire des réglages (enregistré immédiatement).
 import type { HubApi, MobileState } from '../shared/types';
 import { icon } from './icons';
+import { confirmDialog } from './dialogs';
 
 let hubApi: HubApi;
 let notify: (msg: string) => void = () => undefined;
@@ -193,8 +194,9 @@ export function render(state: MobileState): void {
       card.dataset.mobileDevice = d.id;
       const detail = `${d.kind === 'hub' ? 'hub (contrôle complet) · ' : ''}associé le ${fmtDate(d.createdAt)}${d.lastSeenAt ? ` · vu le ${fmtDate(d.lastSeenAt)}` : ''}`;
       const revoke = button('Révoquer', () => {
-        if (!confirm(`Révoquer « ${d.name} » ?\n\n${d.kind === 'hub' ? 'Ce hub' : 'Ce téléphone'} n’aura plus accès au hub ; il faudra l’associer à nouveau.`)) return;
-        void run(() => hubApi.revokeMobileDevice(d.id));
+        void confirmDialog(`Révoquer « ${d.name} » ?\n\n${d.kind === 'hub' ? 'Ce hub' : 'Ce téléphone'} n’aura plus accès au hub ; il faudra l’associer à nouveau.`, { okLabel: 'Révoquer', danger: true }).then((ok) => {
+          if (ok) void run(() => hubApi.revokeMobileDevice(d.id));
+        });
       });
       revoke.style.marginLeft = 'auto';
       card.append(el('span', 'dot on'), el('span', 'name', d.name), el('span', 'detail', detail), revoke);
@@ -214,7 +216,7 @@ export function render(state: MobileState): void {
   body.replaceChildren(...parts);
 }
 
-export function initMobileSettings(hub: HubApi, toast: (msg: string) => void): void {
+export function initMobileSettings(hub: HubApi, toast: (msg: string, kind?: 'info' | 'ok' | 'error') => void): void {
   hubApi = hub;
   notify = toast;
   hub.onEvent((ev) => {

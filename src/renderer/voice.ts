@@ -4,6 +4,7 @@ import { VOICE_MODELS, VOICE_VARIANTS, type HubApi, type HubSettings, type Trans
 import { IS_MAC } from './platform';
 import { iconSvg } from './icons';
 import { ensureModule, refreshModules } from './module-offer';
+import { confirmDialog } from './dialogs';
 
 /** Raccourci de la dictée affiché à l'utilisateur. */
 const VOICE_KEYS = IS_MAC ? '⌘⇧Espace' : 'Ctrl+Maj+Espace';
@@ -12,7 +13,7 @@ type Field = HTMLTextAreaElement | HTMLInputElement;
 
 interface VoiceDeps {
   hub: HubApi;
-  toast(message: string): void;
+  toast(message: string, kind?: 'info' | 'ok' | 'error'): void;
   getSettings(): HubSettings | null;
 }
 
@@ -259,9 +260,9 @@ async function startRecording(target: Field): Promise<void> {
   } catch (err: any) {
     setButtonsState('idle');
     const name = err?.name ?? '';
-    if (name === 'NotAllowedError' || name === 'SecurityError') deps.toast('Accès au micro refusé. Vérifie Paramètres Windows › Confidentialité › Microphone (autoriser les applications de bureau).');
-    else if (name === 'NotFoundError' || name === 'OverconstrainedError') deps.toast('Aucun micro détecté : branche un micro puis réessaie.');
-    else if (!/annulé/.test(err?.message ?? '')) deps.toast(`Dictée vocale indisponible : ${err?.message ?? err}`);
+    if (name === 'NotAllowedError' || name === 'SecurityError') deps.toast('Accès au micro refusé. Vérifie Paramètres Windows › Confidentialité › Microphone (autoriser les applications de bureau).', 'error');
+    else if (name === 'NotFoundError' || name === 'OverconstrainedError') deps.toast('Aucun micro détecté : branche un micro puis réessaie.', 'error');
+    else if (!/annulé/.test(err?.message ?? '')) deps.toast(`Dictée vocale indisponible : ${err?.message ?? err}`, 'error');
   } finally {
     busy = false;
   }
@@ -288,7 +289,7 @@ async function stopRecording(): Promise<void> {
   if (total < 16000 * 0.4) return setButtonsState('idle');
   if (r.peak < 0.004) {
     setButtonsState('idle');
-    return deps.toast('Je n’ai rien entendu : vérifie que le bon micro est sélectionné dans Windows.');
+    return deps.toast('Je n’ai rien entendu : vérifie que le bon micro est sélectionné dans Windows.', 'error');
   }
   const audio = new Float32Array(total);
   let o = 0;
@@ -301,9 +302,9 @@ async function stopRecording(): Promise<void> {
   try {
     const { text } = await transcribe(audio);
     if (text) insertText(r.target, text);
-    else deps.toast('Je n’ai pas compris : réessaie en parlant un peu plus près du micro.');
+    else deps.toast('Je n’ai pas compris : réessaie en parlant un peu plus près du micro.', 'error');
   } catch (err: any) {
-    deps.toast(`Transcription impossible : ${err?.message ?? err}`);
+    deps.toast(`Transcription impossible : ${err?.message ?? err}`, 'error');
   } finally {
     busy = false;
     setButtonsState('idle');
@@ -468,7 +469,7 @@ export async function renderVoiceSettings(box: HTMLElement): Promise<void> {
       if (live) Object.assign(live, { voiceModel: next.voiceModel, voiceLanguage: next.voiceLanguage });
       void refreshModules().catch(() => undefined);
     } catch (err: any) {
-      deps.toast(err?.message ?? String(err));
+      deps.toast(err?.message ?? String(err), 'error');
     }
   };
   selModel.addEventListener('change', () => void saveNow());
@@ -487,11 +488,11 @@ export async function renderVoiceSettings(box: HTMLElement): Promise<void> {
       b.disabled = status.downloading;
       b.onclick = async () => {
         const bytes = await deps.hub.voicePlannedBytes(m.id, variant);
-        if (!confirm(`Télécharger « ${m.label} » (≈ ${mb(bytes)}) ?`)) return;
+        if (!(await confirmDialog(`Télécharger « ${m.label} » (≈ ${mb(bytes)}) ?`, { okLabel: 'Télécharger' }))) return;
         try {
           await deps.hub.downloadVoiceModel(m.id, variant);
         } catch (err: any) {
-          deps.toast(err?.message ?? String(err));
+          deps.toast(err?.message ?? String(err), 'error');
         }
         void renderVoiceSettings(box);
       };
@@ -502,7 +503,7 @@ export async function renderVoiceSettings(box: HTMLElement): Promise<void> {
       d.type = 'button';
       d.disabled = status.downloading;
       d.onclick = async () => {
-        if (!confirm(`Supprimer le modèle « ${m.label} » (${mb(m.diskBytes)}) ? Il sera retéléchargé à la prochaine dictée.`)) return;
+        if (!(await confirmDialog(`Supprimer le modèle « ${m.label} » (${mb(m.diskBytes)}) ? Il sera retéléchargé à la prochaine dictée.`, { okLabel: 'Supprimer', danger: true }))) return;
         if (loaded?.model === m.id) loaded = null;
         await deps.hub.deleteVoiceModel(m.id);
         void renderVoiceSettings(box);

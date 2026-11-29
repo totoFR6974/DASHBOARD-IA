@@ -5,6 +5,7 @@
 import type { AgentRole, AttachmentInfo, Conversation, HubApi, HubEvent, Participant, ProviderInfo, SetupProgress, SetupStatus } from '../shared/types';
 import { icon, type IconName } from './icons';
 import { cachedModule, moduleButton, onModuleChange } from './module-offer';
+import { confirmDialog } from './dialogs';
 
 type H = <K extends keyof HTMLElementTagNameMap>(tag: K, attrs?: Record<string, any>, ...children: (Node | string | null | undefined | false)[]) => HTMLElementTagNameMap[K];
 
@@ -14,7 +15,7 @@ export interface AttachDeps {
   activeConv(): Conversation | undefined;
   providers(): ProviderInfo[];
   roles(): AgentRole[];
-  toast(message: string): void;
+  toast(message: string, kind?: 'info' | 'ok' | 'error'): void;
   imgUrl(path: string): string;
   setParticipants(conv: Conversation, next: Participant[]): Promise<void>;
   /** Ouvre Réglages › Modèle vision. */
@@ -228,7 +229,7 @@ async function pasteSystemFiles(convId: string): Promise<void> {
     for (const p of paths.slice(keep.length)) await deps.hub.deleteAttachment(p).catch(() => undefined);
     if (paths.length > keep.length) deps.toast(`${MAX_PER_MESSAGE} fichiers joints maximum par message : seuls les ${keep.length} premiers sont joints.`);
   } catch (err: any) {
-    deps.toast(`Fichiers du presse-papiers non joints : ${String(err?.message ?? err).replace(/^Error invoking remote method '[^']+': (Error: )?/, '')}`);
+    deps.toast(`Fichiers du presse-papiers non joints : ${String(err?.message ?? err).replace(/^Error invoking remote method '[^']+': (Error: )?/, '')}`, 'error');
   } finally {
     busy--;
     renderAttachStrip();
@@ -428,7 +429,7 @@ export function attachmentChips(files: string[] | undefined): HTMLElement | null
       const name = info?.name ?? attachmentName(p);
       const risky = info?.risky ?? RISKY_RE.test(p);
       const open = () =>
-        deps.hub.openAttachment(p, false).catch((err: any) => deps.toast(String(err?.message ?? err).replace(/^Error invoking remote method '[^']+': (Error: )?/, '')));
+        deps.hub.openAttachment(p, false).catch((err: any) => deps.toast(String(err?.message ?? err).replace(/^Error invoking remote method '[^']+': (Error: )?/, ''), 'error'));
       return h(
         'span',
         { class: 'bubble-file', 'data-path': p },
@@ -455,7 +456,7 @@ export function attachmentChips(files: string[] | undefined): HTMLElement | null
             'aria-label': `Afficher ${name} dans le dossier`,
             onclick: (e: Event) => {
               e.stopPropagation();
-              void deps.hub.openAttachment(p, true).catch((err: any) => deps.toast(String(err?.message ?? err)));
+              void deps.hub.openAttachment(p, true).catch((err: any) => deps.toast(String(err?.message ?? err), 'error'));
             },
           },
           icon('folder'),
@@ -556,7 +557,7 @@ export function renderVisionSettings(box: HTMLElement): void {
 }
 
 async function pullVision(name: string, sizeGb: number): Promise<void> {
-  const ok = confirm(
+  const ok = await confirmDialog(
     `Télécharger le modèle vision ${name} dans Ollama ?\n\nTaille : environ ${gb(sizeGb)} (téléchargé une seule fois depuis ollama.com).\nLicence : Apache 2.0 (usage commercial autorisé).\n\nIl permet aux IA du hub de voir les images : captures d'écran, texte dans une image, vérification des images générées.`,
   );
   if (!ok) return;
@@ -564,7 +565,7 @@ async function pullVision(name: string, sizeGb: number): Promise<void> {
     await deps.hub.installModule('vision', name);
     await deps.hub.listProviders(true);
   } catch (err: any) {
-    if (!/annul/i.test(err?.message ?? '')) deps.toast(String(err?.message ?? err).replace(/^Error invoking remote method '[^']+': (Error: )?/, ''));
+    if (!/annul/i.test(err?.message ?? '')) deps.toast(String(err?.message ?? err).replace(/^Error invoking remote method '[^']+': (Error: )?/, ''), 'error');
   }
   drawVisionSettings();
 }

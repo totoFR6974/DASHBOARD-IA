@@ -37,7 +37,7 @@ const el = (tag: string, cls = '', text = '') => {
   return n;
 };
 
-export async function renderWebMicSettings(web: WebPanelsApi, toast: (msg: string) => void): Promise<void> {
+export async function renderWebMicSettings(web: WebPanelsApi, toast: (msg: string, kind?: 'info' | 'ok' | 'error') => void): Promise<void> {
   const body = box();
   let info: WebMicInfo;
   try {
@@ -71,7 +71,7 @@ export async function renderWebMicSettings(web: WebPanelsApi, toast: (msg: strin
         await web.setMic(p.id, sel.value as WebMicChoice);
         toast(`Micro pour ${p.name} : ${CHOICES.find(([v]) => v === sel.value)?.[1] ?? sel.value}. Recharge le site si une dictée était en cours.`);
       } catch (err: any) {
-        toast(err?.message ?? String(err));
+        toast(err?.message ?? String(err), 'error');
         void renderWebMicSettings(web, toast);
       }
     });

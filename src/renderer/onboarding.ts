@@ -4,6 +4,7 @@ import type { HubApi, HubEvent, ModuleId, ModuleInfo, SetupProgress, SetupStatus
 import { IS_MAC, MOD } from './platform';
 import { icon, ICON_NAMES, type IconName } from './icons';
 import { fmtSize, onModuleChange, refreshModules, sizeText } from './module-offer';
+import { confirmDialog } from './dialogs';
 
 type H = <K extends keyof HTMLElementTagNameMap>(tag: K, attrs?: Record<string, any>, ...children: (Node | string | null | undefined | false)[]) => HTMLElementTagNameMap[K];
 
@@ -553,7 +554,7 @@ async function downloadSelection(): Promise<void> {
   const chosen = mods.list.filter((m) => selectable(m) && mods.sel?.has(m.id));
   if (!chosen.length) return;
   const big = chosen.filter((m) => m.large || m.downloadBytes >= 5 * 1024 ** 3);
-  if (big.length && !confirm(`Gros téléchargement : ${big.map((m) => `${m.name} (${sizeText(m)})`).join(', ')}.\n\nTotal de la sélection : ${fmtSize(selectedBytes())}. Continuer ?`)) return;
+  if (big.length && !(await confirmDialog(`Gros téléchargement : ${big.map((m) => `${m.name} (${sizeText(m)})`).join(', ')}.\n\nTotal de la sélection : ${fmtSize(selectedBytes())}. Continuer ?`, { okLabel: 'Continuer' }))) return;
   mods.started = true;
   mods.errors = {};
   // Tous lancés ensemble (le hub fait passer les modèles Ollama l'un après l'autre) ; l'assistant reste utilisable.
