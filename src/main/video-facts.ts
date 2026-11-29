@@ -1,29 +1,35 @@
 // Module Vidéo : extraction de FAITS en deux passes, sans Electron ni réseau (tout est testé hors ligne par selftest-video.ts).
 //
-//  Passe 1 : la transcription est découpée en morceaux de 3 à 5 min (ou par chapitre YouTube) ; pour chacun, le modèle
-//            sort uniquement des faits en JSON { t, type, fait, valeurs, importance } (texte lu à l'écran compris).
-//  Passe 2 : on garde les faits d'importance ≥ 3, on retire les doublons, puis le modèle les range par étape et rédige
-//            la fiche. Les tableaux (chiffres clés) et les passages sources sont écrits par le code, à partir des faits :
-//            ils ne peuvent donc ni inventer ni arrondir un chiffre.
+//  Passe 1 : la transcription est découpée en morceaux de 2 à 3 min (ou par chapitre YouTube) ; pour chacun, le modèle
+//            sort uniquement des faits en JSON { t, type, fait, valeurs, importance } (texte lu à l'écran compris),
+//            puis un 2e appel (« compléments ») ajoute ce que le premier a oublié ; les deux relevés sont réunis sans doublon.
+//  Passe 2 : on garde les faits d'importance ≥ 3 (≥ 2 pour un réglage ou un avertissement), on retire les doublons, puis le
+//            modèle les range par étape et rédige la fiche. Les tableaux (chiffres clés), les passages sources et les
+//            « autres points » (faits importants que la rédaction a oubliés) sont écrits par le code, à partir des faits :
+//            il ne peut donc ni inventer ni arrondir un chiffre, ni laisser tomber un fait important.
 import { formatTime, parseTimestamp } from './video-time';
 import type { Paragraph, VideoMeta } from './video';
-import { cleanFactText, dedupeBullets, filterActions, isDetailFact, numberTokens, parseScreenTables, renderScreenTable, sameFigure, sanitizeComparisons, stripInventedCurrency, tableNumbers, titleClaimLine, type ScreenTable } from './video-checks';
+import { cleanFactText, dedupeBullets, filterActions, fixTimestamps, isDetailFact, numberTokens, parseScreenTables, renderScreenTable, sameFigure, sanitizeComparisons, stripInventedCurrency, stripUnsupportedCause, tableNumbers, titleClaimLine, uncoveredFacts, type ScreenTable, type TimedSource } from './video-checks';
 
 // ---------- Réglages ----------
 
 /** Version du format des faits ET de leurs consignes : la changer invalide le cache des faits (facts.json). */
-export const FACTS_VERSION = 7;
+export const FACTS_VERSION = 11;
 /** Version de la fiche : une fiche d’une version plus ancienne n’est plus reprise du cache (elle est recalculée). À augmenter aussi quand FACTS_VERSION, FRAMES_VERSION ou les consignes de la passe 2 changent. */
-export const FICHE_VERSION = 6;
+export const FICHE_VERSION = 11;
 /** Importance minimale (1 à 5) des faits gardés pour la fiche. */
 export const MIN_IMPORTANCE = 3;
-/** Durée visée d'un morceau de la passe 1 : de 3 à 5 minutes (secondes). */
-export const CHUNK_MIN_SECONDS = 180;
-export const CHUNK_MAX_SECONDS = 300;
+/** Un réglage ou un avertissement noté 2 (« détail ») est quand même gardé : on ne perd pas une valeur à saisir ni un piège. */
+export const MIN_IMPORTANCE_BY_TYPE: Record<string, number> = { reglage: 2, avertissement: 2 };
+/** Durée visée d'un morceau de la passe 1 : de 2 à 3 minutes (secondes). Moins de texte par appel, donc moins d'oublis du modèle. */
+export const CHUNK_MIN_SECONDS = 120;
+export const CHUNK_MAX_SECONDS = 180;
 /** Un chapitre YouTube plus court que ça est rattaché au suivant (secondes). */
 export const CHAPTER_MIN_SECONDS = 60;
 /** Taille maximale du texte d'un morceau (caractères) : une parole très dense est coupée plus tôt. */
-export const CHUNK_MAX_CHARS = 9000;
+export const CHUNK_MAX_CHARS = 6000;
+/** Un morceau a au moins ce nombre de caractères de parole pour avoir une deuxième extraction (compléments) ; en dessous, un seul passage suffit. */
+export const MIN_CHARS_FOR_SECOND_EXTRACTION = 500;
 /** Contextes essayés dans l'ordre (tokens) : le premier qui tient dans la mémoire vidéo est gardé. */
 export const CTX_LEVELS = [16384, 12288, 8192, 4096];
 /** Nombre de lignes du tableau « Indicateurs et valeurs » de la fiche ; le reste va dans le bloc repliable « Tous les chiffres ». */
@@ -238,12 +244,57 @@ export function dedupeFacts(facts: Fact[]): Fact[] {
 /** Un fait dont la phrase compare deux nombres (« supérieur à la moyenne de… ») perd sa comparaison : seules les valeurs restent. */
 export const cleanFact = (f: Fact): Fact => {
   const fait = cleanFactText(f.fait);
-  return fait === f.fait ? f : { ...f, fait };
+  const importance = boostedImportance({ ...f, fait });
+  return fait === f.fait && importance === f.importance ? f : { ...f, fait, importance };
 };
 
-/** Faits d'importance ≥ `min`, comparaisons du modèle retirées, sans doublon, dans l'ordre de la vidéo. */
-export function selectFacts(facts: Fact[], min = MIN_IMPORTANCE): Fact[] {
-  return dedupeFacts(facts.filter((f) => f.importance >= min).map(cleanFact)).sort((a, b) => a.sec - b.sec);
+/** Une condition chiffrée (« au moins cinq minutes », « seulement si… », « minimum », « seuil ») vaut au moins 4 : elle change ce qu'on fait ou ce qu'on conclut. */
+const CONDITION_RE = /(?<![\p{L}])(?:au moins|au plus|minimum|maximum|seuil|uniquement|seulement|à partir de|ne compte)(?![\p{L}])/iu;
+const NUMBER_WORD_RE = /(?<![\p{L}])(?:un|deux|trois|quatre|cinq|six|sept|huit|neuf|dix|quinze|vingt|trente|cinquante|cent|mille)(?![\p{L}])|\d/iu;
+
+export function boostedImportance(f: Pick<Fact, 'fait' | 'importance' | 'type'>): number {
+  if (f.importance >= 4 || f.type === 'anecdote') return f.importance;
+  return CONDITION_RE.test(f.fait) && NUMBER_WORD_RE.test(f.fait) ? 4 : f.importance;
+}
+
+/** Importance minimale d'un fait : le seuil par type (réglage, avertissement) ou, à défaut, `MIN_IMPORTANCE`. */
+export const minImportanceOf = (type: FactType): number => MIN_IMPORTANCE_BY_TYPE[type] ?? MIN_IMPORTANCE;
+
+/**
+ * Faits retenus, comparaisons du modèle retirées, sans doublon, dans l'ordre de la vidéo.
+ * Sans `min` : seuil par type (3 en général, 2 pour un réglage ou un avertissement) ; avec `min` : ce seuil pour tous.
+ */
+export function selectFacts(facts: Fact[], min?: number): Fact[] {
+  return dedupeFacts(facts.filter((f) => f.importance >= (min ?? minImportanceOf(f.type))).map(cleanFact)).sort((a, b) => a.sec - b.sec);
+}
+
+/** Deux faits de deux extractions du même morceau disent-ils la même chose ? (plus large que `sameFact` : reformulation comprise) */
+function sameIdea(a: Fact, b: Fact): boolean {
+  if (sameFact(a, b)) return true;
+  const wa = words(a.fait);
+  const wb = words(b.fait);
+  if (jaccard(wa, wb) >= 0.5) return true;
+  if (Math.abs(a.sec - b.sec) > 90) return false;
+  // Un fait presque contenu dans l'autre (même idée, moins de mots), ou les mêmes nombres significatifs et des mots en commun.
+  const small = wa.size <= wb.size ? wa : wb;
+  const big = wa.size <= wb.size ? wb : wa;
+  let inside = 0;
+  for (const w of small) if (big.has(w)) inside++;
+  if (small.size >= 4 && inside / small.size >= 0.75) return true;
+  const nb = new Set(factNumbers(b).filter((n) => n.length >= 3));
+  return factNumbers(a).some((n) => n.length >= 3 && nb.has(n)) && jaccard(wa, wb) >= 0.2;
+}
+
+/** Union de deux extractions du même morceau : tous les faits de `a`, plus ceux de `b` qui n'y figurent pas déjà (même idée = écartée). */
+export function unionFacts(a: Fact[], b: Fact[]): { facts: Fact[]; added: number } {
+  const out = [...a];
+  let added = 0;
+  for (const f of b) {
+    if (out.some((k) => sameIdea(k, f))) continue;
+    out.push(f);
+    added++;
+  }
+  return { facts: added ? out.map((f, i) => ({ f, i })).sort((x, y) => x.f.sec - y.f.sec || x.i - y.i).map((x) => x.f) : out, added };
 }
 
 /** Retire des faits (texte et valeurs) toute monnaie réelle ($, €, dollars) que la source (voix, écrans) n'écrit jamais avec ce nombre. */
@@ -371,19 +422,21 @@ export interface ScreenText {
 }
 
 /** Prompt de la passe 1 pour un morceau : le texte horodaté, plus le texte relevé à l'écran dans ce morceau. */
-export function extractPrompt(meta: Pick<VideoMeta, 'title' | 'channel' | 'duration'>, chunk: FactChunk, screens: ScreenText[]): string {
+export function extractPrompt(meta: Pick<VideoMeta, 'title' | 'channel' | 'duration'>, chunk: FactChunk, screens: ScreenText[], known?: Fact[]): string {
   const lines: string[] = [
     `Vidéo : « ${meta.title} »${meta.channel ? ` (${meta.channel})` : ''}, durée ${formatTime(meta.duration)}.`,
     `Passage à analyser : de ${formatTime(chunk.start)} à ${formatTime(chunk.end)}${chunk.title ? ` — chapitre « ${chunk.title} »` : ''}.`,
     '',
-    'Extrais UNIQUEMENT des faits exploitables de ce passage, au format JSON : {"faits":[{"t":"m:ss","type":"chiffre|reglage|methode|conseil|avertissement|anecdote","fait":"...","valeurs":["..."],"importance":1-5,"etape":"concept|developpement|lancement|pub|mises_a_jour|revenus|autre"}]}.',
+    known
+      ? 'Un premier relevé de ce passage existe déjà (liste « DÉJÀ RELEVÉ » plus bas, avant le texte). Relis le texte PHRASE PAR PHRASE : pour chaque phrase qui contient un nombre, une durée, un nom propre, ou une expression de cause, de condition ou de rythme (« parce que », « grâce à », « à cause de », « seulement si », « pendant », « chaque », « de plus en plus »), vérifie qu’un fait de la liste la couvre vraiment (la cause ou le nom propre compris) ; sinon ajoute-la. Ajoute UNIQUEMENT les faits exploitables qui n’y figurent pas encore : ne répète rien de la liste, même reformulé. Cherche surtout ce qu’un premier passage oublie parce que c’est dit en passant, au milieu d’une phrase : les CONDITIONS, les FRÉQUENCES, les MULTIPLICATEURS, les NOMS propres, les SOURCES de trafic ou de revenus, les règles et seuils, les conseils, les avertissements. Format JSON : {"faits":[{"t":"m:ss","type":"chiffre|reglage|methode|conseil|avertissement|anecdote","fait":"...","valeurs":["..."],"importance":1-5,"etape":"concept|developpement|lancement|pub|mises_a_jour|revenus|autre"}]}.'
+      : 'Extrais UNIQUEMENT des faits exploitables de ce passage, au format JSON : {"faits":[{"t":"m:ss","type":"chiffre|reglage|methode|conseil|avertissement|anecdote","fait":"...","valeurs":["..."],"importance":1-5,"etape":"concept|developpement|lancement|pub|mises_a_jour|revenus|autre"}]}.',
     '- "t" : l’horodatage [m:ss] de la ligne où le fait est dit (repris du texte ci-dessous, jamais inventé).',
     '- "fait" : une phrase autonome en français, compréhensible sans le reste de la vidéo : QUOI (l’indicateur ou l’action), la CONDITION ou la CAUSE quand la vidéo la donne (« parce que », « au moment de », « seulement si »), et la valeur exacte. Les éléments d’une même liste ou d’une même définition vont dans UN SEUL fait (liste dans "valeurs"), pas un fait par élément.',
     '- "valeurs" : chaque chiffre, montant, pourcentage, durée ou réglage du fait, recopié TEL QUEL (ex. « 8 crédits par jour », « 2,68 % », « 0,008 »).',
     '- "etape" : concept (d’où vient l’idée, comment la valider) ; developpement (outils, durée et coût de production) ; lancement (bugs, rétention, indicateurs mesurés par la plateforme, événements de sortie) ; pub (réglages, coûts et résultats de la publicité) ; mises_a_jour (rythme, événements, mécanisme qui multiplie les joueurs) ; revenus (montants gagnés, coûts totaux, conversions) ; autre.',
     '- "type" : chiffre (donnée mesurée), reglage (valeur à saisir ou cocher), methode (suite d’étapes), conseil (action recommandée), avertissement (piège, erreur à éviter, publicité ou sponsor, affirmation non prouvée), anecdote.',
     '- "importance" : 5 = directement réutilisable (méthode, réglage à saisir, règle de la plateforme, seuil, coût, revenu, repère de comparaison, événement qui a déclenché un résultat chiffré) ; 4 = très utile ; 3 = utile ; 2 = détail d’outil ou chiffre accessoire qui ne sert pas à refaire la même chose (nombre de faces d’un modèle 3D, solde d’un compte affiché, prix d’un export, nom d’un menu), contexte ; 1 = anecdote, remerciement, mise en scène.',
-    '- Un chiffre n’a de valeur que relié à son sujet : « 15,3 mille joueurs » devient « pic de 15,3 mille joueurs lors de la mise à jour, dû à l’abus d’admin », pas un fait vide.',
+    '- Un chiffre n’a de valeur que relié à son sujet : « 8 mille visites » devient « pic de 8 mille visites le jour de la sortie du mode hiver, après une mention dans la presse », pas un fait vide.',
     '- Une règle de fonctionnement de la plateforme (ce qui compte ou ne compte pas, comment le jeu est promu ou non), un réglage de publicité (objectif, budget, durée, ciblage, taux de conversion), un mécanisme qui a multiplié les joueurs ou les revenus : toujours importance 5.',
     '- Signale en « avertissement » tout passage de sponsor ou de promotion (outil, code, lien) et toute affirmation causale non démontrée.',
     '- Les blocs « ÉCRAN » sont du texte recopié depuis l’image à cet instant (tableaux de statistiques, réglages) : UN fait par réglage ou montant affiché (nom + valeur exacte), avec l’horodatage de l’écran. Un « ? » est illisible : n’invente pas le chiffre. Un écran de réglages que la voix commente est de l’importance 5. Les TABLEAUX de statistiques (une ligne par indicateur : valeur, variation, repères de comparaison) sont recopiés tels quels par le programme dans la fiche : n’en fais PAS un fait par ligne ; extrais seulement ce que la voix en dit (définition d’un indicateur, règle de la plateforme, seuil, conséquence, conseil).',
@@ -391,10 +444,13 @@ export function extractPrompt(meta: Pick<VideoMeta, 'title' | 'channel' | 'durat
     '- Une promesse ou un chiffre énoncé en introduction (titre, « je suis devenu… ») sans être démontré est un « avertissement », importance 3 au plus ; le chiffre démontré plus loin (écran, calcul, total) est le fait important.',
     '- Une RÈGLE ou un CONSEIL prononcé (« il faut… », « ne fais pas… avant de… », « la règle est que… », « ça ne compte que si… », « n’investis pas tant que… ») est TOUJOURS un fait à part, de type conseil ou avertissement, importance 5, avec sa condition et son seuil exacts dans "valeurs" (durée minimale, nombre, délai). Même chose pour la DÉFINITION d’un indicateur qui contient un seuil (« le pourcentage de joueurs qui … pendant au moins N minutes ») : fait à part, seuil exact dans "valeurs". Ne le fonds pas dans un fait voisin.',
     '- Un fait par sujet nommé : chaque événement ou levier qui a fait varier l’audience ou les revenus (avec le chiffre qu’il a produit), chaque source de trafic citée (créateurs de contenu, partenaires, réseaux), le rythme de publication ou de mise à jour, les jours ou périodes à forte audience, chaque programme de revenus ou de récompenses de la plateforme avec son NOM exact et son montant, chaque coût ou investissement chiffré.',
-    '- Le nom exact d’un programme, d’un outil, d’un événement ou d’un indicateur est écrit tel que dit ou lu (« Nom du programme »), jamais remplacé par une description vague.',
+    '- Le nom exact d’un programme, d’un outil, d’un événement ou d’un indicateur est écrit tel que dit ou lu (« Nom du programme »), jamais remplacé par une description vague. Même règle pour une fréquence, un seuil, un multiplicateur et une CAUSE donnée par la voix : on ne les remplace pas par un mot vague (« régulier » pour « chaque semaine », « beaucoup » pour « trois fois plus », « après la mise à jour » pour « à cause de l’événement X »), on les recopie avec leur nom ou leur valeur exacts.',
     '- Ne compare jamais deux chiffres dans "fait" : donne la valeur et son repère (« médiane 20,4 min ») sans dire « supérieur » ou « inférieur ». N’ajoute jamais $, € ni une autre unité qui n’est pas dans le texte ou sur l’écran.',
-    '- Pas plus de 24 faits ; aucun fait si le passage n’en contient pas : {"faits":[]}. Réponds uniquement avec le JSON.',
+    '- Cherche activement ces cinq familles : elles sont souvent dites en passant, au milieu d’une phrase, et c’est ce qu’on oublie le plus. Chacune est un fait à part, importance 4 ou 5 : (1) les CONDITIONS (« ne compte que si… », « seulement après N minutes », « à condition que… », « tant que… ») avec leur seuil ; (2) les FRÉQUENCES et rythmes (« chaque mois », « tous les deux jours », « le dimanche soir », « une fois par trimestre ») ; (3) les MULTIPLICATEURS et variations (« ×2 », « quintuplé », « 10 fois plus », « divisé par deux ») avec ce qui les a causés quand la voix le dit ; (4) les NOMS propres d’événements, de programmes, de tactiques, d’outils, de personnes ou de chaînes cités (écrits tels que dits) ; (5) les SOURCES de trafic ou de revenus (médias, créateurs de contenu, algorithme, partenaires) et leur effet.',
+    known ? '- Pas plus de 12 faits ; {"faits":[]} si tout est déjà dans la liste. Réponds uniquement avec le JSON.' : '- Pas plus de 24 faits ; aucun fait si le passage n’en contient pas : {"faits":[]}. Réponds uniquement avec le JSON.',
   ];
+  if (known?.length) lines.push('', 'DÉJÀ RELEVÉ (ne pas répéter) :', ...known.map((f) => `- [${f.t}] ${f.fait}${f.valeurs.length ? ` — ${f.valeurs.join(' ; ')}` : ''}`));
+  else if (known) lines.push('', 'DÉJÀ RELEVÉ : rien.');
   if (chunk.lead) lines.push('', `(Fin du passage précédent, pour le contexte seulement — n’en extrais rien : [${formatTime(chunk.lead.t)}] ${chunk.lead.text})`);
   lines.push('', 'Texte horodaté :', chunkText(chunk));
   for (const s of screens) lines.push('', `ÉCRAN [${formatTime(s.time)}] (texte lu sur l’image) :`, s.text);
@@ -482,6 +538,7 @@ export function synthesisPrompt(i: SynthesisInput, part: SynthPart = 'all'): str
           '',
         ]
       : []),
+    withBody ? 'Couverture : chaque fait d’importance 4 ou 5 doit se retrouver dans ta réponse (réponse, 5 lignes, case d’action ou puce de prudence) ou dans les chiffres clés ajoutés par le programme ; les faits de type reglage, methode, conseil et avertissement deviennent chacun une case d’action (condition, fréquence, multiplicateur ou nom propre compris). N’ajoute aucune cause (« grâce à… », « à cause de… ») que les faits ne relient pas.' : '',
     'Rappel : utilise uniquement les faits ci-dessus et la description ; reprends les valeurs exactement ; ne compare jamais deux nombres entre eux ; n’ajoute aucune unité absente des faits ; aucune phrase générique ; « non précisé » quand une valeur manque ; ne dis jamais d’une affirmation qu’elle est vérifiée si la vidéo n’en donne aucune preuve.',
   ];
   return lines.filter((l, k, a) => !(l === '' && a[k - 1] === '')).join('\n');
@@ -690,10 +747,46 @@ export function assembleFiche(s: FicheSections): string {
   figs.push(...(tables.length ? ['### Indicateurs et valeurs'] : []), renderKeyFigures(main));
   blocks.push(`## Chiffres clés\n\n${figs.join('\n\n')}`);
   blocks.push(`## Prudence\n\n${(s.prudence ?? '(non produit par le modèle)').trim()}`);
+  // Rien d'important ne se perd : un fait d'importance ≥ 4 dont ni les chiffres ni les mots ne sont dans la fiche est ajouté par le code.
+  const others = otherPoints(s.facts, [...blocks, rest.length ? renderKeyFigures(rest) : ''].join('\n\n'));
+  if (others) blocks.push(`## Autres points repérés dans la vidéo\n\n${others}`);
   if (s.project) blocks.push(`## Pour ton projet\n\n${s.project.trim()}`);
   blocks.push(`## Passages sources\n\n${sourcePassages(s.facts)}`);
   if (rest.length) blocks.push(`<details>\n<summary>Tous les chiffres (${rest.length} de plus)</summary>\n\n${renderKeyFigures(rest)}\n\n</details>`);
   return blocks.join('\n\n');
+}
+
+/** Nombre maximal de lignes de « Autres points repérés dans la vidéo ». */
+export const MAX_OTHER_POINTS = 24;
+
+/** Rang d'un fait pour « Autres points » : l'importance d'abord, puis les faits qui portent une valeur ou un conseil / réglage / avertissement / méthode avant une simple phrase. */
+const otherRank = (f: Fact): number => f.importance * 10 + (f.valeurs.length ? 1 : 0) + (f.type === 'conseil' || f.type === 'avertissement' || f.type === 'methode' ? 1 : 0);
+
+/** Pas plus de 2 lignes dans une même fenêtre de 20 s (un seul écran ne doit pas remplir la section). */
+const OTHER_PER_WINDOW = 2;
+
+/** Faits importants absents du reste de la fiche (voir `uncoveredFacts`), sans doublon, du plus important au moins important, rangés dans l'ordre de la vidéo. */
+export function otherPoints(facts: Fact[], mdSoFar: string, max = MAX_OTHER_POINTS): string {
+  // Importance ≥ 4 d'abord ; les faits d'importance 3 ne comblent que les places restantes (le classement les met après).
+  const missing = uncoveredFacts(facts, mdSoFar, 3)
+    .sort((a, b) => otherRank(b) - otherRank(a) || FIGURE_TYPE_RANK[a.type] - FIGURE_TYPE_RANK[b.type] || a.sec - b.sec);
+  // Les doublons sont écartés, puis on garde les mieux classés (jamais les premiers de la vidéo), avant de les remettre dans l'ordre du temps.
+  const unique = unionFacts([], missing).facts;
+  const rank = new Map(missing.map((f, i) => [f, i] as const));
+  const byRank = [...unique].sort((a, b) => (rank.get(a) ?? 0) - (rank.get(b) ?? 0));
+  const picked: Fact[] = [];
+  for (const f of byRank) {
+    if (picked.length >= max) break;
+    if (picked.filter((p) => Math.abs(p.sec - f.sec) <= 20).length >= OTHER_PER_WINDOW) continue;
+    picked.push(f);
+  }
+  picked.sort((a, b) => a.sec - b.sec);
+  return picked
+    .map((f) => {
+      const extra = f.valeurs.filter((v) => !f.fait.includes(v));
+      return `- [${f.t}] ${f.fait}${extra.length ? ` (${extra.join(' ; ')})` : ''}`;
+    })
+    .join('\n');
 }
 
 /** Contexte des garde-fous appliqués au texte du modèle (voir `finalizeParts`). */
@@ -702,6 +795,8 @@ export interface FinalizeContext {
   facts: Fact[];
   /** Texte de la vidéo et des écrans : seule source des unités monétaires permises. */
   corpus: string;
+  /** Voix et écrans situés dans le temps : sert à recaler un horodatage décalé (absent : pas de recalage). */
+  sources?: TimedSource[];
 }
 
 /**
@@ -717,7 +812,12 @@ export function finalizeParts(parts: SynthesisParts, ctx: FinalizeContext): { pa
     if (cmp.removed.length) notes.push(`${label} : ${cmp.removed.length} comparaison(s) de nombres retirée(s) (non vérifiable ou fausse).`);
     const cur = stripInventedCurrency(cmp.text, ctx.corpus);
     if (cur.removed.length) notes.push(`${label} : unité monétaire absente de la source retirée (${cur.removed.slice(0, 3).join(', ')}).`);
-    return cur.text;
+    const cause = stripUnsupportedCause(cur.text, ctx.facts);
+    if (cause.removed.length) notes.push(`${label} : ${cause.removed.length} lien(s) de cause sans fait à l’appui retiré(s) (${cause.removed.slice(0, 2).join(' | ')}).`);
+    if (!ctx.sources?.length) return cause.text;
+    const ts = fixTimestamps(cause.text, ctx.sources);
+    if (ts.fixed.length) notes.push(`${label} : horodatage recalé sur l’endroit où le chiffre est dit (${ts.fixed.slice(0, 3).join(', ')}).`);
+    return ts.text;
   };
   const out: SynthesisParts = {};
   if (parts.answer) out.answer = clean(parts.answer, 'Réponse');

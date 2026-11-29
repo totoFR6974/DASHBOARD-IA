@@ -40,7 +40,8 @@ import {
   fitFacts,
   groundProject,
   mergeNoteHits,
-  MIN_IMPORTANCE,
+  MIN_CHARS_FOR_SECOND_EXTRACTION,
+  minImportanceOf,
   NO_PROJECT_LINK,
   type NoteHit,
   notesQueriesPrompt,
@@ -56,6 +57,7 @@ import {
   SYNTH_PREDICT_THINK,
   SYNTH_SYSTEM,
   synthesisPrompt,
+  unionFacts,
   type SynthesisParts,
   type SynthPart,
   toolSummary,
@@ -1073,7 +1075,8 @@ export class VideoAnalyzer {
       if (odd.length) warnings.push(`chiffres de la synthèse introuvables dans la vidéo (calcul du modèle ?), à vérifier : ${odd.slice(0, 8).join(', ')}.`);
 
       // Garde-fous du code : comparaisons, unités inventées, actions à l'infinitif, doublons de prudence, puce « titre » calculée.
-      const fin = finalizeParts(rawParts, { title: meta.title, facts: selected, corpus });
+      const sources = [...transcript.paragraphs.map((p) => ({ from: p.start, to: p.end, text: p.text })), ...screens.map((s) => ({ from: s.time, to: s.time, text: repairScreenText(s.text) }))];
+      const fin = finalizeParts(rawParts, { title: meta.title, facts: selected, corpus, sources });
       const parts = fin.parts;
       for (const n of fin.notes) onProgress({ stage: 'fiche', message: `Garde-fou : ${n}`, log: true });
 
@@ -1467,7 +1470,7 @@ export class VideoAnalyzer {
     // Reprise d'une extraction interrompue : les morceaux déjà faits ne sont pas refaits.
     const resume = prev && prev.version === FACTS_VERSION && prev.key === key ? prev : null;
     const file: FactsFile = { version: FACTS_VERSION, key, model, complete: false, withScreens: frames.items.some((f) => hasScreenText(f.description)), chunks: [] };
-    ctx.onProgress({ stage: 'faits', message: `Extraction des faits : ${chunks.length} partie(s) de 3 à 5 min${meta.chapters.length >= 2 ? ' (découpage par chapitres)' : ''}.`, log: true });
+    ctx.onProgress({ stage: 'faits', message: `Extraction des faits : ${chunks.length} partie(s) de 2 à 3 min${meta.chapters.length >= 2 ? ' (découpage par chapitres)' : ''}.`, log: true });
     for (let i = 0; i < chunks.length; i++) {
       if (ctx.signal.aborted) throw new Error('Analyse annulée');
       const c = chunks[i];
@@ -1477,7 +1480,8 @@ export class VideoAnalyzer {
         continue;
       }
       ctx.onProgress({ stage: 'faits', message: `Extraction des faits : partie ${i + 1} sur ${chunks.length} (${formatTime(c.start)}–${formatTime(c.end)})…`, done: i, total: chunks.length });
-      const prompt = extractPrompt(meta, c, screensIn(frames.items, c.start, c.end));
+      const screens = screensIn(frames.items, c.start, c.end);
+      const prompt = extractPrompt(meta, c, screens);
       const window = { start: c.start, end: c.end };
       const call = (temperature: number, format?: unknown) =>
         this.llm(ctx, { stage: 'faits', pass: 'passe 1 (faits)', label: `faits ${i + 1}/${chunks.length}`, model, system: EXTRACT_SYSTEM, prompt, format, numPredict: FACTS_PREDICT, temperature, timeoutMs: 10 * 60_000 });
@@ -1495,13 +1499,23 @@ export class VideoAnalyzer {
         parsed = parseFacts(r.text, window);
       }
       if (parsed.partial && parsed.facts.length) ctx.warnings.push(`faits ${formatTime(c.start)}–${formatTime(c.end)} : réponse du modèle incomplète, seuls les faits complets sont gardés.`);
-      file.chunks.push({ start: c.start, end: c.end, facts: parsed.facts, ...(parsed.partial ? { partial: true } : {}) });
+      let facts = parsed.facts;
+      // Deuxième extraction du même morceau : le modèle relit le texte avec le premier relevé sous les yeux et ne donne que ce qui manque
+      // (conditions, fréquences, multiplicateurs, noms, sources). L'union des deux est gardée, sans doublon.
+      if (talkChars >= MIN_CHARS_FOR_SECOND_EXTRACTION) {
+        const r2 = await this.llm(ctx, { stage: 'faits', pass: 'passe 1b (compléments)', label: `compléments ${i + 1}/${chunks.length}`, model, system: EXTRACT_SYSTEM, prompt: extractPrompt(meta, c, screens, facts), format: FACTS_SCHEMA, numPredict: FACTS_PREDICT, temperature: 0.4, timeoutMs: 10 * 60_000 });
+        const more = parseFacts(r2.text, window);
+        const u = unionFacts(facts, more.facts);
+        facts = u.facts;
+        if (u.added) ctx.onProgress({ stage: 'faits', message: `compléments ${i + 1}/${chunks.length} : ${u.added} fait(s) de plus.`, log: true });
+      }
+      file.chunks.push({ start: c.start, end: c.end, facts, ...(parsed.partial ? { partial: true } : {}) });
       saveJson(path, file);
     }
     file.complete = true;
     saveJson(path, file);
     const facts = file.chunks.flatMap((c) => c.facts);
-    ctx.onProgress({ stage: 'faits', message: `${facts.length} faits extraits (${facts.filter((f) => f.importance >= MIN_IMPORTANCE).length} d’importance ≥ ${MIN_IMPORTANCE}).`, log: true });
+    ctx.onProgress({ stage: 'faits', message: `${facts.length} faits extraits (${facts.filter((f) => f.importance >= minImportanceOf(f.type)).length} retenus par le seuil d’importance).`, log: true });
     return facts;
   }
 
