@@ -60,6 +60,7 @@ import {
 } from './video';
 import {
   assembleFiche,
+  boostedImportance,
   chunkForFacts,
   chunkText,
   CHUNK_MAX_CHARS,
@@ -77,8 +78,11 @@ import {
   fitFacts,
   groundProject,
   mergeNoteHits,
+  MAX_OTHER_POINTS,
   MIN_IMPORTANCE,
+  minImportanceOf,
   NO_PROJECT_LINK,
+  otherPoints,
   type NoteHit,
   notesQueriesPrompt,
   parseFacts,
@@ -93,19 +97,24 @@ import {
   type SynthesisParts,
   toolSummary,
   ungroundedNumbers,
+  unionFacts,
 } from './video-facts';
 import {
   cleanFactText,
   dedupeBullets,
   filterActions,
+  fixTimestamps,
   parseNumber,
   parseScreenTables,
   renderScreenTable,
+  sameFigure,
   repairScreenText,
   sanitizeComparisons,
   startsWithInfinitive,
   stripInventedCurrency,
+  stripUnsupportedCause,
   titleClaimLine,
+  uncoveredFacts,
   verifyComparison,
 } from './video-checks';
 import { findExecutable, isAllowedToolUrl, TOOL_ASSETS, toolPlatform, VideoTools } from './video-tools';
@@ -311,24 +320,24 @@ function testFacts(check: Check, root: string): void {
   const long: Paragraph[] = Array.from({ length: 48 }, (_, i) => para(i * 30, `phrase numéro ${i} du discours `.repeat(8)));
   const ch = chunkForFacts(long, [], 1440);
   const spans = ch.map((c) => Math.round(c.end - c.start));
-  check(ch.length === 5 && spans.every((s) => s >= 180 && s <= 330), `chunkForFacts : 24 min → morceaux de 3 à 5 min (${spans.join(', ')} s)`);
+  check(ch.length === 8 && spans.every((s) => s >= 120 && s <= 190), `chunkForFacts : 24 min → morceaux de 2 à 3 min (${spans.join(', ')} s)`);
   check(ch.reduce((n, c) => n + c.paragraphs.length, 0) === 48 && ch.every((c, i) => i === 0 || c.start > ch[i - 1].start), 'chunkForFacts : aucun paragraphe perdu ni répété, ordre conservé');
   check(ch.every((c, i) => i === 0 || (c.lead && c.lead.t < c.start)), 'chunkForFacts : la fin du morceau précédent sert de contexte');
   const short = chunkForFacts(long.slice(0, 4), [], 120);
   check(short.length === 1 && short[0].start === 0, 'chunkForFacts : vidéo courte → un seul morceau');
   check(chunkForFacts([], [], 100).length === 0, 'chunkForFacts : transcription vide');
   const p645 = Array.from({ length: 21 }, (_, i) => para(i * 30, 'mot '.repeat(60)));
-  check(chunkForFacts(p645, [], 645).length === 3, 'chunkForFacts : 10 min 45 → 3 morceaux');
+  check(chunkForFacts(p645, [], 645).length === 4, 'chunkForFacts : 10 min 45 → 4 morceaux');
   const dense = Array.from({ length: 10 }, (_, i) => para(i * 30, 'x'.repeat(4000)));
   check(chunkForFacts(dense, [], 300).every((c) => chunkText(c).length <= CHUNK_MAX_CHARS + 4100), 'chunkForFacts : une parole très dense est coupée plus tôt (taille bornée)');
 
   const para800 = Array.from({ length: 27 }, (_, i) => para(i * 30, 'mot '.repeat(40)));
   const byChap = chunkForFacts(para800, [{ start: 0, title: 'Intro' }, { start: 90, title: 'Concept' }, { start: 400, title: 'Pub' }, { start: 700, title: 'Fin' }], 800);
-  check(byChap.length === 4 && byChap.map((c) => c.title).join('|') === 'Intro|Concept|Pub|Fin' && byChap[1].start === 90 && byChap[2].start === 420, `chunkForFacts : un morceau par chapitre YouTube (${byChap.map((c) => `${c.title}@${c.start}`).join(', ')})`);
+  check(byChap.length === 6 && byChap.map((c) => c.title).join('|') === 'Intro|Concept (1/2)|Concept (2/2)|Pub (1/2)|Pub (2/2)|Fin' && byChap[1].start === 90 && byChap[3].start === 420, `chunkForFacts : un morceau par chapitre YouTube, coupé au-delà de 3 min (${byChap.map((c) => `${c.title}@${c.start}`).join(', ')})`);
   const merged = chunkForFacts(para800, [{ start: 0, title: 'A' }, { start: 30, title: 'Court' }, { start: 300, title: 'B' }], 800);
-  check(merged.length >= 2 && merged[0].title === 'A + Court', 'chunkForFacts : un chapitre de moins d’une minute est rattaché au suivant');
+  check(merged.length >= 2 && /^A \+ Court/.test(merged[0].title ?? ''), 'chunkForFacts : un chapitre de moins d’une minute est rattaché au suivant');
   const bigChap = chunkForFacts(Array.from({ length: 60 }, (_, i) => para(i * 30, 'mot '.repeat(30))), [{ start: 0, title: 'Long' }, { start: 1500, title: 'Suite' }], 1800);
-  check(bigChap.filter((c) => /^Long/.test(c.title ?? '')).length >= 5, 'chunkForFacts : un chapitre de 25 min est coupé en morceaux de 3 à 5 min');
+  check(bigChap.filter((c) => /^Long/.test(c.title ?? '')).length >= 5, 'chunkForFacts : un chapitre de 25 min est coupé en morceaux de 2 à 3 min');
 
   // Lecture des faits (JSON valide, entouré, tronqué, malformé)
   const good = JSON.stringify({ faits: [{ t: '1:05', type: 'chiffre', fait: 'Le taux de rétention J1 est de 8,4 %', valeurs: ['8,4 %'], importance: 5 }, { t: '2:10', type: 'Conseils', fait: 'Régler le budget à 8 crédits par jour', valeurs: ['8 crédits par jour'], importance: 4 }] });
@@ -383,6 +392,66 @@ function testFacts(check: Check, root: string): void {
   check(sp.includes('Prudence') && sp.includes('Actions par étape') && sp.includes('Réponse à ta demande') && sp.includes('Meshy') && sp.includes('est-ce utile ?'), 'synthesisPrompt : sections imposées, description (sponsor) et demande');
   check(synthesisPrompt({ meta: { title: 'How I Made $10M Robux', channel: 'C', duration: 100, description: '' }, facts: kept, titleClaim: true }).includes('AUCUNE puce sur le titre') && !sp.includes('AUCUNE puce sur le titre'), 'synthesisPrompt : le titre est laissé au code seulement quand il mêle monnaie réelle et monnaie de jeu');
   check(!synthesisPrompt({ meta: { title: 'T', channel: '', duration: 100, description: '' }, facts: kept }).includes('Réponse à ta demande'), 'synthesisPrompt : pas de section « Réponse » sans demande');
+  check(/Couverture : chaque fait d’importance 4 ou 5/.test(sp) && /N’ajoute aucune cause/.test(sp), 'synthesisPrompt : chaque fait important doit figurer, aucune cause inventée');
+
+  // Passe 1 : deux extractions réunies, seuil par type, consignes de compléments
+  const known = [f('1:05', 'Le CPM moyen est de 4 Robux par clic', ['4 Robux'], 5)];
+  const more = [f('1:06', 'CPM moyen : 4 Robux par clic', ['4 Robux'], 4), f('1:30', 'La partie ne compte que si le joueur reste au moins 5 minutes', ['5 minutes'], 5, 'avertissement'), f('0:40', 'Une mise à jour par semaine', ['1 par semaine'], 4, 'conseil')];
+  const un = unionFacts(known, more);
+  check(un.added === 2 && un.facts.length === 3 && un.facts.every((x, i) => i === 0 || x.sec >= un.facts[i - 1].sec), `unionFacts : le doublon est écarté, les 2 faits nouveaux sont ajoutés, ordre de la vidéo (${un.facts.map((x) => x.t).join(', ')})`);
+  check(unionFacts(known, known).added === 0 && unionFacts(known, []).facts.length === 1 && unionFacts([], known).facts.length === 1, 'unionFacts : relevé identique ou vide → rien d’ajouté');
+  check(unionFacts([], [f('1:00', 'Budget de 8 crédits par jour', ['8 crédits'], 4), f('1:02', 'Budget : 8 crédits par jour', ['8 crédits'], 5), f('5:00', 'Retention de 8,4 %', ['8,4 %'], 4)]).facts.length === 2, 'unionFacts : dédoublonne aussi à l’intérieur d’un même relevé');
+  const low = [f('1:00', 'Régler la durée à 7 jours', ['7 jours'], 2, 'reglage'), f('2:00', 'Piège : un bouton caché relance la pub', [], 2, 'avertissement'), f('3:00', 'Détail d’outil sans intérêt', ['3'], 2, 'chiffre'), f('4:00', 'Autre détail anodin de méthode', [], 2, 'methode'), f('5:00', 'Un chiffre utile mesuré à l’écran', ['12 %'], 3, 'chiffre')];
+  const kl = selectFacts(low);
+  check(kl.length === 3 && kl.filter((x) => x.importance === 2).every((x) => x.type === 'reglage' || x.type === 'avertissement'), `selectFacts : seuil par type, réglage et avertissement gardés dès 2 (${kl.map((x) => x.t).join(', ')})`);
+  check(minImportanceOf('chiffre') === MIN_IMPORTANCE && minImportanceOf('reglage') === 2 && minImportanceOf('avertissement') === 2 && selectFacts(low, 3).length === 1, 'minImportanceOf : 3 par défaut, 2 pour réglage et avertissement ; un seuil explicite est prioritaire');
+  const pc = extractPrompt({ title: 'Titre', channel: 'Chaîne', duration: 1440 }, chunk, [], known);
+  check(/Un premier relevé de ce passage existe déjà/.test(pc) && pc.includes('DÉJÀ RELEVÉ (ne pas répéter)') && pc.includes('[1:05] Le CPM moyen est de 4 Robux par clic — 4 Robux') && /Pas plus de 12 faits/.test(pc), 'extractPrompt (compléments) : liste de ce qui est déjà relevé, 12 faits au plus');
+  check(/DÉJÀ RELEVÉ : rien/.test(extractPrompt({ title: 'Titre', channel: '', duration: 100 }, chunk, [], [])) && !/DÉJÀ RELEVÉ/.test(pr) && /Pas plus de 24 faits/.test(pr), 'extractPrompt : sans relevé préalable, pas de liste ; 24 faits au plus');
+  check(['CONDITIONS', 'FRÉQUENCES', 'MULTIPLICATEURS', 'NOMS propres', 'SOURCES'].every((w) => pr.includes(w) && pc.includes(w)), 'extractPrompt : cinq familles cherchées (conditions, fréquences, multiplicateurs, noms propres, sources)');
+  check(!/meshy|bloons|263|admin|youtube?urs?|creator rewards|abus/i.test(`${pr}\n${pc}\n${EXTRACT_SYSTEM}`), 'extractPrompt : aucune consigne propre à une vidéo de test');
+
+  // Couverture : un fait important absent de la fiche est ajouté par le code
+  const covFacts = [f('5:00', 'Le coût total est de 35,974 Robux', ['35,974'], 5), f('6:00', 'Une mise à jour par semaine', ['une par semaine'], 5, 'conseil'), f('7:00', 'Une blague', [], 5, 'anecdote'), f('8:00', 'Reste cinq minutes minimum', ['5 minutes'], 3, 'conseil'), f('9:00', 'Budget doublé le lendemain', [], 5, 'conseil'), f('9:30', 'Nombre de faces du modèle : 4500', ['4500'], 5)];
+  const covMd = '- [ ] Doubler le budget le lendemain si les résultats sont bons [9:00]\n- Le coût total : 35 974 Robux [5:00]';
+  check(uncoveredFacts(covFacts, covMd).map((x) => x.t).join() === '6:00', `uncoveredFacts : seul le fait important absent de la fiche est repéré (${uncoveredFacts(covFacts, covMd).map((x) => x.t).join()})`);
+  check(otherPoints(covFacts, covMd) === '- [6:00] Une mise à jour par semaine (une par semaine)\n- [8:00] Reste cinq minutes minimum (5 minutes)' && otherPoints(covFacts.filter((x) => x.t !== '6:00' && x.t !== '8:00'), covMd) === '', 'otherPoints : une ligne par fait manquant (importance 3 en dernier, dans les places restantes), rien quand tout est couvert');
+  const topics = ['chocolat', 'bateau', 'montagne', 'violon', 'fenêtre', 'tortue', 'lumière', 'jardin', 'marteau', 'planète', 'cuisine', 'horloge', 'voyage', 'cascade', 'tempête', 'mirroir', 'papillon', 'ordinateur', 'carnet', 'volcan'];
+  const manyMissing = [...topics, ...topics.map((w) => w + 'x')].map((w, i) => f(formatTime(60 + i * 40), `${w} ${String.fromCharCode(97 + i)}zeta ${String.fromCharCode(97 + i)}mori`, [], 4 + (i % 2), 'conseil'));
+  const om = otherPoints(manyMissing, '').split('\n');
+  check(om.length === MAX_OTHER_POINTS && MAX_OTHER_POINTS === 24, `otherPoints : au plus 24 lignes (${om.length} : ${om.slice(0, 3).join(' / ')})`);
+  // À la coupe, un conseil important de la fin de la vidéo passe avant les faits moins bien classés du début
+  const lateTip = f('10:29', 'Ne jamais manquer les mises à jour hebdomadaires', ['hebdomadaires'], 5, 'conseil');
+  const omLate = otherPoints([lateTip, ...manyMissing.map((x) => ({ ...x, importance: 4 }))], '').split('\n');
+  check(omLate.length === 24 && omLate.some((l) => l.includes('hebdomadaires')), 'otherPoints : à la coupe, le conseil d’importance 5 de la fin de vidéo est gardé');
+  const crowd = otherPoints(['a', 'b', 'c', 'd'].map((w, i) => f(formatTime(60 + i * 5), `${w}zeta ${w}mori ${w}quila ${w}plume`, [], 4, 'conseil')), '').split('\n');
+  check(crowd.length === 2, `otherPoints : 2 lignes au plus par fenêtre de 20 s (${crowd.length})`);
+  // Une condition chiffrée monte à 4 ; une fourchette de coût n'est pas le doublon d'un chiffre voisin
+  check(boostedImportance({ fait: 'Un joueur compte seulement après au moins cinq minutes de jeu.', importance: 3, type: 'chiffre' }) === 4, 'boostedImportance : « au moins cinq minutes » passe à 4');
+  check(boostedImportance({ fait: 'Le créateur est content.', importance: 3, type: 'chiffre' }) === 3 && boostedImportance({ fait: 'Au moins cinq blagues.', importance: 3, type: 'anecdote' }) === 3, 'boostedImportance : phrase sans condition ou anecdote inchangée');
+  const fig1 = { ...f('5:44', 'Le créateur gagne 100 000 Robux par jour', ['100 000'], 5), etape: 'revenus' as const };
+  const fig2 = { ...f('7:17', 'Chaque mise à jour coûte entre 50 000 et 100 000 Robux', ['50 000', '100 000'], 5), etape: 'revenus' as const };
+  check(!sameFigure(fig1, fig2) && !sameFigure(fig2, fig1), 'sameFigure : « 50 000 à 100 000 » n’est pas le doublon de « 100 000 par jour » (même étape, minutes d’écart)');
+  check(sameFigure(fig1, { ...f('5:50', 'Le jeu rapporte 100 000 Robux chaque jour', ['100 000'], 4), etape: 'revenus' as const }), 'sameFigure : même chiffre dit deux fois reste un doublon');
+  const asm = assembleFiche({ facts: covFacts, summary: '- Coût 35,974 Robux [5:00]', actions: covMd, prudence: '- Rien' });
+  check(asm.includes('## Autres points repérés dans la vidéo') && asm.indexOf('## Prudence') < asm.indexOf('## Autres points repérés') && asm.indexOf('## Autres points repérés') < asm.indexOf('## Passages sources') && asm.includes('- [6:00] Une mise à jour par semaine'), 'assembleFiche : « Autres points repérés dans la vidéo » entre Prudence et Passages sources');
+  check(!assembleFiche({ facts: covFacts.filter((x) => x.t !== '6:00'), summary: '- Coût 35,974 Robux [5:00]', actions: covMd, prudence: '- Rien' }).includes('Autres points repérés'), 'assembleFiche : pas de section « Autres points » quand tout est couvert');
+
+  // Causes non étayées et horodatages décalés
+  const causeFacts = [f('4:50', '1 300 joueurs simultanés atteints', ['1,300'], 5), f('3:38', 'Le stand « suivre la mise à jour » a triplé les joueurs', ['x3'], 5, 'methode'), f('9:57', 'Une mise à jour par semaine', [], 5, 'conseil')];
+  const c1 = stripUnsupportedCause('- Atteindre 1,300 joueurs simultanés grâce aux mises à jour [4:50]', causeFacts);
+  check(c1.removed.length === 1 && c1.text === '- Atteindre 1,300 joueurs simultanés [4:50]', `stripUnsupportedCause : cause sans fait à l’appui retirée (${c1.text})`);
+  const c2 = '- Tripler les joueurs grâce au stand de suivi de la mise à jour [3:38]';
+  check(stripUnsupportedCause(c2, causeFacts).text === c2 && stripUnsupportedCause(c2, causeFacts).removed.length === 0, 'stripUnsupportedCause : cause reliée par un fait → gardée');
+  check(stripUnsupportedCause('- Le pic vient de l’événement [6:45], à cause de l’abus d’admin.', []).removed.length === 1 && stripUnsupportedCause('Texte sans cause [1:00]', causeFacts).text === 'Texte sans cause [1:00]', 'stripUnsupportedCause : « à cause de » traité aussi, texte sans cause inchangé');
+  const tsrc = [{ from: 0, to: 60, text: 'intro sans chiffre' }, { from: 93, to: 110, text: 'un autre sujet : 12 minutes' }, { from: 437, to: 469, text: 'Up until release, I spent 35,974 Robux. Every update 50,000 to 100,000 Robux.' }];
+  const t1 = fixTimestamps('- Le coût total du jeu est de 35,974 Robux [1:33]', tsrc);
+  check(t1.fixed.length === 1 && t1.text === '- Le coût total du jeu est de 35,974 Robux [7:17]', `fixTimestamps : horodatage décalé recalé sur l’endroit où le chiffre est dit (${t1.text})`);
+  check(fixTimestamps('- Coût 35,974 Robux [7:20]', tsrc).fixed.length === 0 && fixTimestamps('- Montant 99,999 Robux [1:33]', tsrc).text === '- Montant 99,999 Robux [1:33]' && fixTimestamps('- Sans nombre [1:33]', tsrc).fixed.length === 0, 'fixTimestamps : horodatage juste, nombre introuvable ou ligne sans nombre → inchangés');
+  const t2 = fixTimestamps('Oui : 34 jours de développement [1:33], 35,974 Robux de coût [1:33], 12 minutes [1:40].', tsrc);
+  check(t2.text === 'Oui : 34 jours de développement [1:33], 35,974 Robux de coût [7:17], 12 minutes [1:40].', `fixTimestamps : chaque horodatage ne vérifie que les nombres qui le précèdent (${t2.text})`);
+  const fp = finalizeParts({ summary: '- Atteindre 35,974 Robux grâce aux mises à jour [1:33]' }, { title: 'T', facts: causeFacts, corpus: '35,974 Robux', sources: tsrc });
+  check(fp.parts.summary === '- Atteindre 35,974 Robux [7:17]' && fp.notes.length === 2, `finalizeParts : cause retirée et horodatage recalé, avec une note chacun (${fp.parts.summary})`);
 
   // Images : mots qui annoncent un écran
   check(screenCueScore('and as you can see here the retention is 8.4% and the revenue 13,483 robux').score >= 5, 'screenCueScore : « as you can see » + statistiques + chiffres');
@@ -478,7 +547,7 @@ function testFacts(check: Check, root: string): void {
 // ---------- Pipeline complet avec un faux Ollama (aucune IA réelle) ----------
 
 interface FakeCall {
-  kind: 'facts' | 'queries' | 'synthese' | 'projet' | 'autre';
+  kind: 'facts' | 'complements' | 'queries' | 'synthese' | 'projet' | 'autre';
   numCtx: number;
   think: unknown;
   system: string;
@@ -507,7 +576,12 @@ async function testPipeline(check: Check, root: string): Promise<void> {
       opts.lastCtx = body.options.num_ctx;
       let kind: FakeCall['kind'] = 'autre';
       let content = '';
-      if (body.format?.type === 'object') {
+      if (body.format?.type === 'object' && /DÉJÀ RELEVÉ/.test(prompt)) {
+        kind = 'complements';
+        const t = /Texte horodaté :\n\[([\d:]+)\]/.exec(prompt)?.[1] ?? '0:00';
+        // Le complément répète un fait déjà relevé (écarté par l'union) et en apporte un nouveau (gardé).
+        content = JSON.stringify({ faits: [{ t, type: 'chiffre', fait: `Le budget publicitaire est de 8 crédits par jour (partie ${t})`, valeurs: ['8 crédits par jour'], importance: 5 }, { t, type: 'conseil', fait: `Ne pas lancer la pub avant d’avoir corrigé les bugs (complément ${t})`, valeurs: ['avant correction des bugs'], importance: 4 }] });
+      } else if (body.format?.type === 'object') {
         kind = 'facts';
         const t = /Texte horodaté :\n\[([\d:]+)\]/.exec(prompt)?.[1] ?? '0:00';
         content = JSON.stringify({ faits: [{ t, type: 'chiffre', fait: `Le budget publicitaire est de 8 crédits par jour (partie ${t})`, valeurs: ['8 crédits par jour', '13,483 Robux'], importance: 5 }, { t, type: 'anecdote', fait: `Une blague sans intérêt à ${t}`, valeurs: [], importance: 1 }] });
@@ -560,7 +634,12 @@ async function testPipeline(check: Check, root: string): Promise<void> {
     const a1 = await analyzer.analyze(url, { images: false }, ac.signal, onProgress);
     const factCalls = calls.filter((c) => c.kind === 'facts');
     const nChunks = factCalls.length;
-    check(nChunks === 3 && calls.filter((c) => c.kind === 'synthese').length === 1, `pipeline : passe 1 par morceau (${nChunks} appels), passe 2 en un seul appel`);
+    const compCalls = calls.filter((c) => c.kind === 'complements');
+    check(nChunks === 4 && calls.filter((c) => c.kind === 'synthese').length === 1, `pipeline : passe 1 par morceau de 2 à 3 min (${nChunks} appels), passe 2 en un seul appel`);
+    check(compCalls.length === nChunks && compCalls.every((c) => /Un premier relevé de ce passage existe déjà/.test(c.prompt) && /DÉJÀ RELEVÉ \(ne pas répéter\)/.test(c.prompt) && /Le budget publicitaire est de 8 crédits/.test(c.prompt)), 'pipeline : 2e extraction par morceau (compléments), avec la liste de ce qui est déjà relevé');
+    check(compCalls.every((c) => c.numCtx === 16384 && c.think === false), 'pipeline : compléments avec le même contexte et sans réflexion');
+    check(a1.markdown.includes('Ne pas lancer la pub avant d’avoir corrigé les bugs'), 'pipeline : un fait n’apparaissant qu’aux compléments arrive dans la fiche (union des deux extractions)');
+    check(!!a1.stats && a1.stats.some((s) => s.pass === 'passe 1b (compléments)' && s.calls === nChunks), 'pipeline : passe 1b comptée à part (durée et tokens)');
     check(calls.every((c) => c.numCtx === 16384), 'pipeline : num_ctx explicite de 16384 dans chaque appel');
     check(calls.every((c) => c.think === false), 'pipeline : sans réflexion (think:false) par défaut');
     check(factCalls.every((c) => /Extrais UNIQUEMENT des faits/.test(c.prompt) && /EXPLOITABLES/.test(c.system)), 'pipeline : consignes strictes envoyées dans le message système');

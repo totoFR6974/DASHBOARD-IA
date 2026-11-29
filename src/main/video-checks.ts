@@ -377,8 +377,12 @@ function jaccard(a: Set<string>, b: Set<string>): number {
 /** Deux faits disent-ils le même chiffre ? (un nombre significatif commun, et même étape, ou même sujet, ou moins d'une minute d'écart) */
 export function sameFigure(a: Fact, b: Fact): boolean {
   const na = new Set(bigNumbers(`${a.valeurs.join(' ')} ${a.fait}`));
-  const shared = bigNumbers(`${b.valeurs.join(' ')} ${b.fait}`).filter((n) => na.has(n));
+  const nb = new Set(bigNumbers(`${b.valeurs.join(' ')} ${b.fait}`));
+  const shared = [...nb].filter((n) => na.has(n));
   if (!shared.length) return false;
+  // Un fait qui porte d'autres nombres que l'autre (« entre 50 000 et 100 000 » face à « 100 000 par jour ») dit autre chose : doublon seulement si très proche dans le temps.
+  const sameSet = shared.length === na.size && shared.length === nb.size;
+  if (!sameSet) return Math.abs(a.sec - b.sec) <= 60 && jaccard(words(a.fait), words(b.fait)) >= 0.3;
   return (a.etape && a.etape === b.etape) || Math.abs(a.sec - b.sec) <= 60 || jaccard(words(a.fait), words(b.fait)) >= 0.12;
 }
 
@@ -414,7 +418,7 @@ export function actionHasSource(line: string, facts: Fact[], radius = 15): boole
   const ls = stems(text);
   const lnum = new Set(bigNumbers(text));
   for (const f of facts) {
-    if (!(ACTION_TYPES as readonly string[]).includes(f.type)) continue;
+    if (!(ACTION_TYPES as readonly string[]).includes(f.type) || isDetailFact(f)) continue;
     if (!stamps.some((t) => Math.abs(t - f.sec) <= radius)) continue;
     const fs = stems(`${f.fait} ${f.valeurs.join(' ')}`);
     let n = 0;
@@ -567,4 +571,112 @@ export function titleClaimLine(title: string, facts: Fact[]): string | null {
   const realVsTitle = real.n >= P ? `en dollars le total (${fmtNumber(real.n)} $) atteint ${fmtNumber(P)}` : `en dollars la vidéo donne ${fmtNumber(real.n)} $, soit environ ${fmtNumber(Math.round(ratio))} fois moins que ${fmtNumber(P)}`;
   const tail = ratio >= 5 ? ' Le titre joue sur la confusion entre les deux monnaies.' : '';
   return `- **Titre ambigu** : « ${title} » annonce ${promise.text} sans dire clairement la monnaie. Selon la vidéo, ${fmtNumber(game.n)} Robux cumulés [${game.f.t}] valent environ ${fmtNumber(real.n)} $ [${real.f.t}] : ${gameVsTitle} ; ${realVsTitle}.${tail}`;
+}
+
+// ---------- Causes non étayées et horodatages décalés dans la rédaction du modèle ----------
+
+/** Extrait de la vidéo situé dans le temps : un paragraphe de la voix (de `from` à `to`) ou un écran lu (`from` = `to`). */
+export interface TimedSource {
+  from: number;
+  to: number;
+  text: string;
+}
+
+/** Début d'une cause rédigée par le modèle (« grâce aux mises à jour », « à cause de… »), jusqu'à la fin de la phrase ou l'horodatage. */
+const CAUSE_RE = /(?:,\s*)?(?<![\p{L}])((?:grâce|grace)\s+(?:à|aux?|a)|à cause (?:de|du|des|d['’])|en raison (?:de|du|des|d['’])|du fait (?:de|du|des|d['’]))(?![\p{L}])([^.;\n[(]*)/giu;
+
+/**
+ * Une cause écrite par le modèle (« X grâce à Y ») n'est gardée que si UN fait relie Y à X (mots de la cause, et un mot ou un
+ * nombre de la proposition principale) ; sinon la cause est retirée et la constatation seule reste. Aucun lien causal inventé.
+ */
+export function stripUnsupportedCause(text: string, facts: Fact[]): { text: string; removed: string[] } {
+  const removed: string[] = [];
+  const out = String(text ?? '')
+    .split(/\r?\n/)
+    .map((line) =>
+      line.replace(CAUSE_RE, (all: string, _lead: string, cause: string, offset: number) => {
+        const main = line.slice(0, offset).replace(/\[[^\]]*\]/g, ' ');
+        const cs = stems(cause);
+        if (!cs.size) return all;
+        const ms = stems(main);
+        const mn = new Set(bigNumbers(main));
+        const need = Math.max(1, Math.ceil(cs.size * 0.6));
+        const supported = facts.some((f) => {
+          const t = `${f.fait} ${f.valeurs.join(' ')}`;
+          const fs = stems(t);
+          let c = 0;
+          for (const w of cs) if (fs.has(w)) c++;
+          if (c < need) return false;
+          let m = 0;
+          for (const w of ms) if (fs.has(w)) m++;
+          return m >= 1 || bigNumbers(t).some((n) => mn.has(n));
+        });
+        if (supported) return all;
+        removed.push(all.trim());
+        return '';
+      }),
+    )
+    .map((l) => l.replace(/\s+(\[\d)/g, ' $1').replace(/\s+$/g, (s) => (s.includes('\n') ? s : '')));
+  return { text: out.join('\n'), removed };
+}
+
+/**
+ * Un nombre écrit par le modèle avec un horodatage où il n'est jamais dit ni affiché (à 30 s près) est rattaché à l'endroit le plus
+ * proche où la vidéo le donne vraiment ; si la vidéo ne le donne nulle part, la ligne est laissée telle quelle.
+ */
+export function fixTimestamps(text: string, sources: TimedSource[]): { text: string; fixed: string[] } {
+  const fixed: string[] = [];
+  const prepared = sources.map((s) => ({ ...s, nums: new Set(bigNumbers(s.text)) }));
+  const out = String(text ?? '')
+    .split(/\r?\n/)
+    .map((line) => {
+      if (!stampsOf(line).length) return line;
+      // Chaque horodatage ne répond que des nombres écrits juste avant lui (depuis l'horodatage précédent) : une ligne qui énumère
+      // plusieurs chiffres « X [1:33], Y [2:19] » ne mélange pas les segments.
+      let last = 0;
+      let res = '';
+      for (const m of line.matchAll(/\[(?:(\d{1,2}):)?(\d{1,2}):(\d{2})\]/g)) {
+        const idx = m.index ?? 0;
+        const nums = bigNumbers(line.slice(last, idx).replace(/\[[^\]]*\]/g, ' '));
+        const at = (m[1] ? Number(m[1]) * 3600 : 0) + Number(m[2]) * 60 + Number(m[3]);
+        const gap = (x: { from: number; to: number }): number => (at < x.from ? x.from - at : at > x.to ? at - x.to : 0);
+        const has = nums.length ? prepared.filter((x) => nums.some((n) => x.nums.has(n))) : [];
+        let stamp = m[0];
+        if (has.length && !has.some((x) => gap(x) <= 30)) {
+          const best = has.reduce((a, b) => (gap(b) < gap(a) ? b : a));
+          stamp = `[${formatTime(Math.round(best.from))}]`;
+          fixed.push(`${m[0]} → ${stamp}`);
+        }
+        res += line.slice(last, idx) + stamp;
+        last = idx + m[0].length;
+      }
+      return res + line.slice(last);
+    });
+  return { text: out.join('\n'), fixed };
+}
+
+// ---------- Couverture : un fait important doit figurer dans la fiche ----------
+
+/**
+ * Faits importants (importance ≥ `min`, hors anecdotes et détails d'interface) dont la fiche ne dit rien : ni leurs nombres
+ * (tous), ni, pour un fait sans nombre, une ligne qui reprend l'essentiel de ses mots à proximité de son horodatage.
+ */
+export function uncoveredFacts(facts: Fact[], md: string, min = 4): Fact[] {
+  const lines = md.split(/\r?\n/).map((l) => ({ stamps: stampsOf(l), stems: stems(l.replace(/\[[^\]]*\]/g, ' ')) }));
+  const mdNums = new Set(numberTokens(md.replace(/\[[^\]]*\]/g, ' ')));
+  return facts.filter((f) => {
+    if (f.importance < min || f.type === 'anecdote' || isDetailFact(f)) return false;
+    const t = `${f.fait} ${f.valeurs.join(' ')}`;
+    const nums = bigNumbers(t);
+    if (nums.length) return !nums.every((n) => mdNums.has(n));
+    const fs = stems(t);
+    if (!fs.size) return false;
+    const need = fs.size === 1 ? 1 : Math.max(2, Math.ceil(fs.size * 0.5));
+    return !lines.some((l) => {
+      if (l.stamps.length && !l.stamps.some((s) => Math.abs(s - f.sec) <= 30)) return false;
+      let c = 0;
+      for (const w of fs) if (l.stems.has(w)) c++;
+      return c >= need;
+    });
+  });
 }

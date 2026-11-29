@@ -8,6 +8,7 @@
 //   EVAL_FACTS_MODEL    modèle de la passe 1 (défaut : qwen3:14b)
 //   EVAL_SYNTH_MODEL    modèle de la passe 2 (défaut : celui de la passe 1)
 //   EVAL_VISION_MODEL   modèle vision (défaut : qwen3-vl:8b-instruct ; « none » = pas d'images)
+//   EVAL_FACTS_ONLY=1   s'arrête après la passe 1 (faits) et mesure le RAPPEL : quels faits de la liste de référence sont dans le cache des faits
 //   EVAL_THINK=1        réflexion activée pour la passe 2
 //   EVAL_SPLIT=1        passe 2 en deux appels (a : actions et prudence ; b : réponse et 5 lignes)
 //   EVAL_NOTES_DIR     dossier de notes .md de TEST : active la section « Pour ton projet » (recherche par mots-clés)
@@ -38,6 +39,7 @@ const visionEnv = process.env.EVAL_VISION_MODEL || 'qwen3-vl:8b-instruct';
 const images = visionEnv !== 'none';
 const think = process.env.EVAL_THINK === '1';
 const split = process.env.EVAL_SPLIT === '1';
+const factsOnly = process.env.EVAL_FACTS_ONLY === '1';
 const appData = process.env.APPDATA || join(homedir(), 'AppData', 'Roaming');
 const toolsDir = process.env.EVAL_TOOLS_DIR || join(appData, 'Hub IA', 'tools', 'video');
 
@@ -78,6 +80,22 @@ const checks: [string, (t: string) => boolean][] = [
   ['8. Coûts et revenus (36K, 50–100K, 2M Creator Rewards, 13,48M ≈ 51K $)', (t) => [/36\s?k/i, /50\s?(?:à|-|–|to)\s?100\s?k/i, /2\s?m\b/i, /13[.,]48/, /51\s?k/i].filter((r) => r.test(t)).length >= 4],
   ['9. Prudence : sponsor Meshy, titre gonflé, biais du survivant, affirmation non vérifiée', (t) => /meshy/i.test(t) && /survivant/i.test(t) && /(titre|10\s?m)/i.test(t) && /(non prouv|non v[ée]rifi|aucune preuve|pas de preuve|algorithme)/i.test(t)],
 ];
+/** Faits PRONONCÉS ou affichés dans la vidéo de test, à retrouver dans le cache de la passe 1 (motifs sur le texte « fait + valeurs »). */
+const recallItems: [string, RegExp][] = [
+  ['partie comptée seulement après 5 min', /(cinq|5|five)\s*(?:min|minutes)/i],
+  ['CTR d’environ 2 %', /2[.,]\d+\s?%|\bctr\b|taux de clic/i],
+  ['coût par partie 0,008–0,015', /0[.,]0(?:08|11|15)|\bcpp\b/i],
+  ['doubler le budget le lendemain', /(?:deux fois|2 fois|×\s?2|x\s?2|doubl)/i],
+  ['joueurs ×3 (stand « suivre la mise à jour »)', /tripl|×\s?3|3 fois|trois fois/i],
+  ['stand / invitation à suivre la mise à jour', /stand|invit|suivre|follow/i],
+  ['événement « admin abuse »', /admin/i],
+  ['YouTubeurs', /youtub|bags/i],
+  ['une mise à jour par semaine', /hebdo|chaque semaine|par semaine|weekly|(?:mise à jour|update)s?[^.]{0,30}semaine|manqué[^.]{0,20}semaine/i],
+  ['pics du week-end', /week-?end/i],
+  ['50 à 100K R$ par mise à jour', /50[,. ]?000/],
+  ['Creator Rewards (nom)', /creator rewards|récompenses? (?:de |des )?créateurs?/i],
+  ['2M R$ de Creator Rewards', /2 million|\b2M\b/i],
+];
 const generic = /(persévér|il faut tester|faire de la pub|rester motivé|ne jamais abandonner|travailler dur)/i;
 
 /** Corps d'une section « ## titre » de la fiche (jusqu'au prochain « ## » ou au bloc <details>). */
@@ -116,6 +134,26 @@ function qualityChecks(md: string): { label: string; ok: boolean; detail: string
   return out;
 }
 
+/** Rappel de la passe 1 : les faits de la liste retrouvés dans <HUB_DATA_DIR>/videos/<id>/facts.json, et le coût en temps par appel. */
+function reportRecall(calls: { label: string; ms: number; prompt: number; out: number }[], total: number): void {
+  const file = join(dataDir!, 'videos', id, images ? 'facts.json' : 'facts-sans-images.json');
+  const f = JSON.parse(readFileSync(file, 'utf8')) as { chunks: { start: number; end: number; facts: { t: string; fait: string; valeurs: string[]; importance: number; type: string }[] }[] };
+  const facts = f.chunks.flatMap((c) => c.facts);
+  console.log(`\nPasse 1 seule :${f.chunks.length} morceaux, ${facts.length} faits · durée totale ${total.toFixed(0)} s`);
+  for (const label of ['faits', 'compléments']) {
+    const l = calls.filter((c) => c.label === label);
+    if (l.length) console.log(`  ${label} : ${l.length} appel(s) · ${(l.reduce((n, c) => n + c.ms, 0) / 1000).toFixed(0)} s · prompt ${l.reduce((n, c) => n + c.prompt, 0)} tok · réponse ${l.reduce((n, c) => n + c.out, 0)} tok`);
+  }
+  let hit = 0;
+  console.log('\nRappel (faits de la liste présents dans le cache de la passe 1) :');
+  for (const [name, re] of recallItems) {
+    const m = facts.filter((x) => re.test(`${x.fait} ${x.valeurs.join(' ')}`));
+    if (m.length) hit++;
+    console.log(`  ${m.length ? 'OUI' : 'non'}  ${name}${m.length ? `  [${m.slice(0, 3).map((x) => `${x.t}/${x.importance}`).join(' ')}]` : ''}`);
+  }
+  console.log(`Rappel : ${hit}/${recallItems.length}`);
+}
+
 async function main(): Promise<void> {
   const models = await installedModels();
   for (const m of [factsModel, synthModel, ...(images ? [visionEnv] : [])]) if (!models.includes(m)) throw new Error(`Modèle absent d'Ollama : ${m} (installés : ${models.join(', ')})`);
@@ -138,9 +176,25 @@ async function main(): Promise<void> {
     lastStage = p.stage;
   };
   console.log(`Vidéo ${id} · passe 1 : ${factsModel} · passe 2 : ${synthModel}${think ? ' (réflexion)' : ''}${split ? ' (2 appels)' : ''} · vision : ${images ? visionEnv : 'aucune'} · demande : ${demande ?? 'aucune'}`);
+  const abort = new AbortController();
+  const callLog: { label: string; ms: number; prompt: number; out: number }[] = [];
+  const baseProgress = onProgress;
+  const progress = (p: VideoProgress): void => {
+    baseProgress(p);
+    const m = /^(faits|compléments) \d+\/\d+ · [^·]+· prompt (\d+)\/\d+ tok · réponse (\d+) tok · ([\d.]+) s/.exec(p.message);
+    if (m) callLog.push({ label: m[1], prompt: Number(m[2]), out: Number(m[3]), ms: Number(m[4]) * 1000 });
+    if (factsOnly && p.stage === 'synthese') abort.abort();
+  };
   const notes = process.env.EVAL_NOTES_DIR ? notesFrom(process.env.EVAL_NOTES_DIR) : undefined;
   const analyzer = new VideoAnalyzer(host);
-  const r = await analyzer.analyze(`https://www.youtube.com/watch?v=${id}`, { demande, images, think, split, notes, factsModel, synthesisModel: synthModel }, new AbortController().signal, onProgress);
+  let r: Awaited<ReturnType<VideoAnalyzer['analyze']>>;
+  try {
+    r = await analyzer.analyze(`https://www.youtube.com/watch?v=${id}`, { demande, images, think, split, notes, factsModel, synthesisModel: synthModel }, abort.signal, progress);
+  } catch (err) {
+    if (!(factsOnly && abort.signal.aborted)) throw err;
+    reportRecall(callLog, (Date.now() - t0) / 1000);
+    return;
+  }
   const total = (Date.now() - t0) / 1000;
 
   const md = readFileSync(r.fichePath, 'utf8');
